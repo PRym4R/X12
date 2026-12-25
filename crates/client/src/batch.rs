@@ -1,6 +1,16 @@
 use super::{Client, Frame, VecDeque};
 const LIMIT: usize = 64;
 
+/// Half-open rectangle in source buffer pixels.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DamageRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Default)]
 pub(super) struct Batch {
     bytes: Vec<u8>,
@@ -16,6 +26,40 @@ impl Batch {
 }
 
 impl Client {
+    /// None submits synchronously. A cookie queues asynchronous feedback.
+    pub fn present_damage(
+        &mut self,
+        window: u32,
+        image: u32,
+        cookie: Option<u32>,
+        logical: [u32; 2],
+        scale: [u32; 2],
+        rects: &[DamageRect],
+    ) -> Result<(), i32> {
+        let bits = self.capabilities().unwrap_or_default();
+        let required = x12_wire::CAP_SCALE | x12_wire::CAP_DAMAGE;
+        if bits & required != required || (cookie.is_some() && bits & x12_wire::CAP_PRESENT == 0) {
+            return Err(1);
+        }
+        if rects.is_empty() || rects.len() > x12_wire::MAX_RECTS {
+            return Err(2);
+        }
+        let mut words = vec![window, image];
+        words.extend(cookie);
+        words.extend(logical);
+        words.extend(scale);
+        for r in rects {
+            if r.width == 0 || r.height == 0 {
+                return Err(2);
+            }
+            words.extend([r.x as u32, r.y as u32, r.width, r.height]);
+        }
+        if cookie.is_some() {
+            self.queue(x12_wire::PRESENT_DAMAGE_ASYNC, &words)
+        } else {
+            self.call(x12_wire::PRESENT_DAMAGE, &words, 0).map(|_| ())
+        }
+    }
     fn queue(&mut self, op: u16, args: &[u32]) -> Result<(), i32> {
         self.queue_bytes(op, args.iter().flat_map(|v| v.to_be_bytes()).collect())
     }
@@ -58,8 +102,34 @@ impl Client {
     pub fn queue_present(&mut self, window: u32, image: u32) -> Result<(), i32> {
         self.queue(8, &[window, image])
     }
+    /// Drain one reply, then two events per success. Use distinct cookies until completion.
+    pub fn queue_present_async(&mut self, window: u32, image: u32, cookie: u32) -> Result<(), i32> {
+        if self.capabilities().unwrap_or_default() & x12_wire::CAP_PRESENT == 0 {
+            return Err(1);
+        }
+        self.queue(x12_wire::PRESENT_ASYNC, &[window, image, cookie])
+    }
     pub fn queue_sync(&mut self) -> Result<(), i32> {
         self.queue(1, &[])
+    }
+    pub fn queue_present_scaled(
+        &mut self,
+        window: u32,
+        image: u32,
+        cookie: u32,
+        w: u32,
+        h: u32,
+        num: u32,
+        den: u32,
+    ) -> Result<(), i32> {
+        let bits = self.capabilities().unwrap_or_default();
+        if bits & x12_wire::CAP_SCALE == 0 || bits & x12_wire::CAP_PRESENT == 0 {
+            return Err(1);
+        }
+        self.queue(
+            x12_wire::PRESENT_SCALED_ASYNC,
+            &[window, image, cookie, w, h, num, den],
+        )
     }
     /// Returns the number of replies to drain. No strip is queued on rejection.
     pub fn queue_rgb(

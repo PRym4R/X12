@@ -19,7 +19,7 @@ def run(data):
     return subprocess.run([EXE], input=data, capture_output=True, timeout=5)
 
 
-def exchange(cases):
+def exchange(cases, feedback=False):
     data = b"".join(packet(i, *req) for i, (req, _, _) in enumerate(cases, 1))
     result = run(data)
     assert result.returncode == 0, result.stderr
@@ -33,6 +33,14 @@ def exchange(cases):
         previous = stamp
         assert struct.unpack_from(f">{len(expected)}I", result.stdout, offset + 28) == expected
         offset += size
+        if feedback and req[0] == 17 and kind == 1:
+            for event in (1, 2):
+                fields = HEADER.unpack_from(result.stdout, offset)
+                assert fields[:6] == (b"X12\x01", 40, 3, 2, event, i)
+                assert fields[6] >= previous
+                previous = fields[6]
+                assert struct.unpack_from(">III", result.stdout, offset+28) == req[1:]
+                offset += 40
     assert offset == len(result.stdout)
 
 
@@ -148,3 +156,68 @@ exchange(cases)
 for profile in (setup, v02):
     exchange([profile, ((13, 1, 1, 1, 2, 2, block), 2, (1,)), ((1,), 1, ())])
 print("PASS: RGB24 feature gating, subrectangles, malformed requests and Present snapshot")
+
+for profile in (setup, v02):
+    exchange([profile, ((17, 1, 2, 3), 2, (1,))])
+exchange([
+    ((0, 0, 2, 64, 8), 1, (1, 0, 2, 65536, 1024, 1, 12, 72)),
+    ((2, 1, 2, 2), 1, ()), ((7, 2, 0, 0, 2, 2), 1, ()),
+    ((13, 1, 0, 0, 2, 2, block), 1, ()),
+    ((17, 2, 1), 2, (2,)), ((17, 2, 9, 1), 2, (4,)),
+    ((17, 2, 1, 0xffffffff), 1, ()),
+    ((3, 1, 0, 0, 2, 2, red), 1, ()),
+    ((10, 0, 0, 2, 2), 1, (0x010203, 0x112233, 0xaabbcc, 0x00ff00)),
+    ((17, 2, 1, 0), 1, ()), ((5, 1), 1, ()),
+    ((10, 0, 0, 2, 2), 1, (red,)*4), ((1,), 1, ()),
+], feedback=True)
+print("PASS: pipelined headless feedback, rejected frames and snapshot lifetime")
+
+damage = (25, 2, 1, 3, 2, 1, 1)
+for profile in (setup, v02):
+    exchange([profile, ((*damage, 0, 0, 1, 1), 2, (1,))])
+exchange([
+    ((0, 0, 2, 1536, 0), 1, (1, 0, 2, 65536, 1024, 1, 12, 1536)),
+    ((2, 1, 3, 2), 1, ()), ((7, 2, 0, 0, 3, 2), 1, ()),
+    ((3, 1, 0, 0, 3, 2, 1), 1, ()),
+    ((*damage, 0, 0, 1, 1), 1, ()),
+    ((10, 0, 0, 3, 2), 1, (1,)*6),
+    ((3, 1, 0, 0, 3, 2, 2), 1, ()),
+    (damage, 2, (2,)),
+    ((*damage, 0, 0, 1, 1, 1, 1, 0, 1), 2, (2,)),
+    (damage + (0, 0, 1, 1)*65, 2, (2,)),
+    ((10, 0, 0, 3, 2), 1, (1,)*6),
+    ((*damage, 0xffffffff, 0, 2, 1, 2, 1, 0xffffffff, 1), 1, ()),
+    ((10, 0, 0, 3, 2), 1, (2, 1, 1, 1, 1, 2)),
+    ((25, 2, 1, 3, 2, 1, 1, 0x7fffffff, 0, 0xffffffff, 1), 1, ()),
+    ((10, 0, 0, 3, 2), 1, (2, 1, 1, 1, 1, 2)),
+])
+print("PASS: damage baseline, clipping, bounds and atomic rejection")
+
+for profile in (setup, v02):
+    exchange([profile, ((18, 1, 0, 0, 1, 1, 1, b"abcd"), 2, (1,))])
+exchange([
+    ((0, 0, 2, 256, 0), 1, (1, 0, 2, 65536, 1024, 1, 12, 256)),
+    ((2, 1, 3, 1), 1, ()), ((7, 2, 0, 0, 3, 1), 1, ()),
+    ((18, 1, 0, 0, 3, 1, 1, bytes.fromhex("ff000000 ff000080 ff0000ff")), 1, ()),
+    ((8, 2, 1), 1, ()), ((7, 3, 0, 0, 3, 1), 1, ()),
+    ((18, 1, 0, 0, 3, 1, 2, bytes.fromhex("0000ff00 0000ff80 0000ffff")), 1, ()),
+    ((18, 1, 0, 0, 3, 1, 2, bytes(11)), 2, (2,)),
+    ((18, 1, 0, 0, 1, 1, 3, bytes(4)), 2, (2,)),
+    ((18, 1, 1, 0, 0xffffffff, 1, 2, bytes(4)), 2, (2,)),
+    ((4, 1, 0, 0), 1, (0xff0000,)), ((8, 3, 1), 1, ()),
+    ((10, 0, 0, 3, 1), 1, (0xff, 0x80007f, 0xff0000)),
+    ((3, 1, 0, 0, 1, 1, 0x123456), 1, ()), ((8, 3, 1), 1, ()),
+    ((10, 0, 0, 1, 1), 1, (0x123456,)),
+])
+print("PASS: BGRX byte order, straight alpha over blue, bounds and opaque Fill")
+
+# Golden decoder vectors independent of the C and Rust encoders.
+exchange([
+    ((0, 0, 2, 256, 0), 1, (1, 0, 2, 65536, 1024, 1, 12, 256)),
+    ((2, 7, 3, 1), 1, ()), ((7, 8, 0, 0, 3, 1), 1, ()),
+    ((18, bytes.fromhex("00000007 00000000 00000000 00000003 00000001 00000001 "
+                        "56341200 563412ab 563412ff")), 1, ()),
+    ((8, 8, 7), 1, ()), ((10, 0, 0, 3, 1), 1, (0x123456,)*3),
+    ((18, 7, 0, 0, 1, 1, 2, bytes.fromhex("563412ff")), 1, ()),
+    ((8, 8, 7), 1, ()), ((10, 0, 0, 1, 1), 1, (0x123456,)),
+])

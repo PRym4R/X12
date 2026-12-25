@@ -1,6 +1,7 @@
 #include "x12.h"
 #include <assert.h>
 #include <stdio.h>
+#include <string.h>
 #include <poll.h>
 
 static void wait_ready(X12 *c, short events) {
@@ -11,6 +12,22 @@ static void wait_ready(X12 *c, short events) {
 
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
+    if (argc == 3 && strcmp(argv[2], "capture") == 0) {
+        uint32_t flags;
+        X12 *client = x12_connect_v02(argv[1], X12_CAP_PIXELS32, 0, &flags);
+        assert(client && !x12_create_image(client, 7, 3, 2));
+        uint8_t rows[25];
+        const uint8_t first[] = {0x56,0x34,0x12,0xff, 1,2,3,4, 5,6,7,8};
+        const uint8_t last[] = {9,10,11,12, 13,14,15,16, 17,18,19,20};
+        memcpy(rows, first, 12);
+        memcpy(rows+13, last, 12);
+        /* Byte 12 is deliberately uninitialized. No trailing row padding. */
+        assert(!x12_upload32(client,7,0,0,3,2,X12_ARGB8888,13,rows,sizeof rows));
+        rows[12]=0xde;
+        assert(!x12_upload32(client,7,0,0,3,2,X12_XRGB8888,13,rows,sizeof rows));
+        x12_close(client);
+        return 0;
+    }
     if (argc == 3) {
         uint32_t flags = 0;
         assert(!x12_connect_v02(argv[1], 0, 0, &flags));
@@ -46,8 +63,11 @@ int main(int argc, char **argv) {
     assert(x12_subscribe(c, 7, 1) == X12_UNSUPPORTED);
     assert(x12_sync(c) == X12_OK);
     x12_close(c);
-    c = x12_connect_v02(argv[1], X12_CAP_RGB_RECT, 0, &enabled);
-    assert(c && enabled == X12_CAP_RGB_RECT);
+    c = x12_connect_v02(argv[1], X12_CAP_RGB_RECT, X12_CAP_SHM_RGB, &enabled);
+    assert(c && (enabled & X12_CAP_RGB_RECT));
+#if defined(__linux__) && defined(__x86_64__)
+    assert(enabled & X12_CAP_SHM_RGB);
+#endif
     static uint8_t buf[1024*1024*3];
     for (unsigned y=0; y<1024; ++y) {
         for (unsigned x=0; x<1024; ++x) {
@@ -103,6 +123,70 @@ int main(int argc, char **argv) {
     assert(x12_sync(c)==0);
     assert(x12_read_pixel(c,1,61,63,&pixel)==0 && pixel==99);
     puts("PASS: 6400 batched commands, ordered errors, Present and Sync");
+    assert(x12_queue_present_async(c,1,1,0)==X12_UNSUPPORTED);
+    x12_close(c);
+    c = x12_connect_v02(argv[1], X12_CAP_HEADLESS_PRESENT, 0, &enabled);
+    assert(c && enabled == X12_CAP_HEADLESS_PRESENT);
+    assert(!x12_create_image(c,2,4,4));
+    assert(!x12_create_window(c,3,0,0,4,4));
+    assert(!x12_queue_present_async(c,3,2,42));
+    assert(!x12_queue_present_async(c,9,2,43));
+    assert(!x12_queue_sync(c));
+    assert(!x12_flush_batch(c));
+    assert(!x12_next_reply(c));
+    assert(x12_next_reply(c)==X12_UNKNOWN);
+    assert(!x12_next_reply(c));
+    for (unsigned i=0; i<2; ++i) {
+        X12Event ev;
+        assert(!x12_next_event(c,&ev));
+        assert(ev.type==(i ? X12_FRAME_DONE_HEADLESS : X12_BUFFER_RELEASE));
+        assert(ev.window==3 && ev.a==2 && ev.b==42);
+    }
+    assert(!x12_destroy_image(c,2));
+    assert(!x12_create_image(c,2,4,4));
+    assert(!x12_queue_present_async(c,3,2,44));
+    assert(!x12_flush_batch(c));
+    assert(!x12_next_reply(c));
+    X12Event ev;
+    assert(!x12_next_event(c,&ev) && ev.type==X12_BUFFER_RELEASE && ev.b==44);
+    assert(!x12_next_event(c,&ev) && ev.type==X12_FRAME_DONE_HEADLESS && ev.b==44);
+    x12_close(c);
+    puts("PASS: headless release and completion, ordered errors and ID reuse");
+    c = x12_connect_v02(argv[1], X12_CAP_SCALE | X12_CAP_DAMAGE | X12_CAP_HEADLESS_PRESENT, 0, &enabled);
+    assert(c && !x12_get_output(c,bounds) && bounds[2]==1 && bounds[3]==1);
+    assert(!x12_create_image(c,1,640,400));
+    assert(!x12_create_window(c,2,0,0,320,200));
+    assert(!x12_fill(c,1,638,398,2,2,0x134578));
+    assert(!x12_present_scaled(c,2,1,320,200,2,1));
+    assert(!x12_read_output_pixel(c,319,199,&pixel) && pixel==0x134578);
+    assert(!x12_queue_present_scaled(c,2,1,77,320,200,2,1));
+    assert(!x12_flush_batch(c) && !x12_next_reply(c));
+    assert(!x12_next_event(c,&ev) && ev.type==X12_BUFFER_RELEASE && ev.b==77);
+    assert(!x12_next_event(c,&ev) && ev.type==X12_FRAME_DONE_HEADLESS && ev.b==77);
+    X12DamageRect rects[] = {{-1,-1,3,3},{638,398,2,2}};
+    uint32_t cookie=78;
+    assert(!x12_fill(c,1,0,0,640,400,0x135799));
+    assert(x12_present_damage(c,2,1,320,200,2,1,rects,65,NULL)==X12_INVALID);
+    assert(!x12_present_damage(c,2,1,320,200,2,1,rects,1,NULL));
+    assert(!x12_read_output_pixel(c,0,0,&pixel) && pixel==0x135799);
+    assert(!x12_read_output_pixel(c,319,199,&pixel) && pixel==0x134578);
+    assert(!x12_present_damage(c,2,1,320,200,2,1,rects,2,&cookie));
+    assert(!x12_flush_batch(c) && !x12_next_reply(c));
+    assert(!x12_next_event(c,&ev) && ev.type==X12_BUFFER_RELEASE && ev.b==78);
+    assert(!x12_next_event(c,&ev) && ev.type==X12_FRAME_DONE_HEADLESS && ev.b==78);
+    assert(!x12_read_output_pixel(c,319,199,&pixel) && pixel==0x135799);
+    x12_close(c);
+    c = x12_connect_v02(argv[1], X12_CAP_PIXELS32, 0, &enabled);
+    assert(c && !x12_create_image(c,1,1024,1024));
+    const uint8_t padded[] = {1,2,3,0,99,99,4,5,6,255};
+    assert(!x12_upload32(c,1,0,0,1,2,X12_XRGB8888,6,padded,sizeof padded));
+    assert(!x12_read_pixel(c,1,0,1,&pixel) && pixel==0x060504);
+    assert(x12_upload32(c,1,0,0,1,2,1,SIZE_MAX,padded,sizeof padded)==X12_INVALID);
+    assert(x12_upload32(c,1,0,0,1,2,1,3,padded,sizeof padded)==X12_INVALID);
+    assert(x12_upload32(c,1,0,0,1,2,1,6,padded,9)==X12_INVALID);
+    assert(!x12_upload32(c,1,0,0,1024,768,X12_ARGB8888,4096,buf,sizeof buf));
+    assert(!x12_read_pixel(c,1,1023,767,&pixel));
+    assert(pixel==(uint32_t)(buf[sizeof buf-2]<<16 | buf[sizeof buf-3]<<8 | buf[sizeof buf-4]));
     x12_close(c);
     puts("PASS: 1024x1024 RGB24 upload, first and last pixels of each strip");
     puts("PASS: C ABI over Unix socket, exact RGB and recovery from errors");

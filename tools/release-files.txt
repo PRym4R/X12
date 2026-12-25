@@ -38,6 +38,10 @@ crates/server/src/main.rs
 crates/server/src/manager.rs
 crates/wire/Cargo.toml
 crates/wire/src/lib.rs
+crates/wire/src/layout.rs
+crates/wire/src/scale.rs
+crates/wire/src/presentation.rs
+crates/wire/src/shm.rs
 docs/ARCHITECTURE_AUDIT.md
 docs/benchmark-check.json
 docs/benchmark.json
@@ -58,6 +62,8 @@ LICENSE-APACHE
 LICENSE-MIT
 protocol/draft-0.1.md
 protocol/draft-0.2.md
+protocol/presentation.md
+protocol/buffer-layout.md
 protocol/wm.md
 README.md
 RELEASE.md
@@ -67,8 +73,12 @@ scripts/note.ps1
 tests/approval.py
 tests/bench.mjs
 tests/bench.py
+tests/bench_rgb.c
+tests/bench_rgb.sh
 tests/client.c
 tests/client.py
+tests/shm.py
+tests/scale.py
 tests/conformance.py
 tests/dwm.py
 tests/fbdev.py

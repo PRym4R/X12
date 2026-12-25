@@ -1,4 +1,4 @@
-use super::{serve, Session, Shared};
+use super::{Session, Shared};
 use std::{
     collections::HashMap,
     fs::DirBuilder,
@@ -230,6 +230,7 @@ fn accept(
                     }
                     ["press", x, y] => {
                         if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                            let (x, y) = state.lock().unwrap().logical_point(x, y);
                             controller.press(&state, x, y);
                         }
                     }
@@ -308,7 +309,14 @@ fn accept(
             let run = || -> io::Result<()> {
                 stream.set_write_timeout(Some(Duration::from_secs(5)))?;
                 if !input && repaint.is_none() {
-                    return serve(&stream, &stream, session, start);
+                    return super::serve_transport(
+                        &stream,
+                        &stream,
+                        session,
+                        start,
+                        None,
+                        Some(&stream),
+                    );
                 }
                 let writer = stream.try_clone()?;
                 let (outgoing, frames) = std::sync::mpsc::sync_channel(OUTBOUND_FRAMES);
@@ -329,7 +337,7 @@ fn accept(
                         let _ = writer.shutdown(std::net::Shutdown::Both);
                     }
                 })?;
-                super::serve_with_input(
+                super::serve_transport(
                     &stream,
                     io::sink(),
                     session,
@@ -339,6 +347,7 @@ fn accept(
                         repaint: repaint.clone(),
                         layout: input.then(|| wake.clone()),
                     }),
+                    Some(&stream),
                 )
             };
             let result = run();

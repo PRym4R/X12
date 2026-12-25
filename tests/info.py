@@ -34,6 +34,7 @@ with tempfile.TemporaryDirectory() as tmp:
             assert fields["Images per session"] == "1"
             assert fields["Bitmap"] == fields["RGB rectangles"] == "yes"
             assert fields["Input subscriptions"] == ("yes" if enabled else "no")
+            assert fields["Headless PresentAsync"] == ("no" if enabled else "yes")
             assert fields["Event extensions"] == fields["Input subscriptions"]
             assert fields["Maximum event payload"] == ("256 bytes" if enabled else "12 bytes")
         finally:

@@ -22,6 +22,13 @@ fn main() -> Result<(), String> {
         (2, "Input subscriptions"),
         (x12_wire::CAP_EVENT_EXTENSIONS, "Event extensions"),
         (x12_wire::CAP_RGB_RECT, "RGB rectangles"),
+        (x12_wire::CAP_SHM_RGB, "Shared RGB"),
+        (x12_wire::CAP_REUSE_RGB, "Reusable RGB"),
+        (x12_wire::CAP_HEADLESS_PRESENT, "Headless PresentAsync"),
+        (x12_wire::CAP_KMS_PRESENT, "KMS PresentAsync"),
+        (x12_wire::CAP_PIXELS32, "32-bit pixels"),
+        (x12_wire::CAP_SCALE, "Surface scaling"),
+        (x12_wire::CAP_DAMAGE, "Buffer damage"),
     ];
     let optional = features.iter().fold(0, |bits, (bit, _)| bits | bit);
     let mut client = x12::Client::open_unix(stream, Some((0, optional)))
@@ -36,6 +43,13 @@ fn main() -> Result<(), String> {
     println!("Protocol: {}.{}", s.version.0, s.version.1);
     println!("Session: {}", s.namespace);
     println!("Display: {w}x{h}");
+    if s.features & x12_wire::CAP_SCALE != 0 {
+        let [pw, ph, n, d] = client
+            .output_info()
+            .map_err(|code| format!("GetOutput failed ({code})"))?;
+        println!("Physical output: {pw}x{ph}");
+        println!("Preferred scale: {n}/{d}");
+    }
     println!("Maximum windows: {windows}");
     println!("Maximum readback: {pixels} pixels");
     println!("Maximum frame: {} bytes", s.frame_bytes);

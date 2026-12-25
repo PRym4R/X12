@@ -101,6 +101,17 @@ pub fn render(
 
     let editor = bundled && std::env::var_os("x12editor").is_some();
     if let Some(path) = dir {
+        shared
+            .lock()
+            .unwrap()
+            .configure_output(super::display::Size {
+                width: w as u32,
+                height: h as u32,
+            })?;
+        #[cfg(feature = "kms")]
+        if matches!(&fb, super::output::Output::Kms(_)) {
+            shared.lock().unwrap().kms_feedback = true;
+        }
         shared.lock().unwrap().track_damage();
         super::local::graphical(path, shared.clone(), start, tx.clone(), Default::default())?;
     } else if !editor {
@@ -207,6 +218,11 @@ pub fn render(
     let manager = shared.lock().unwrap().controller.clone();
     let mut modifiers = 0u32;
     let mut full = true;
+    let scaled = shared
+        .lock()
+        .unwrap()
+        .output
+        .is_some_and(|(_, n, d)| n != d);
     let mut repaint = false;
     let mut previous = (x as usize, y as usize);
     let mut samples = [0; 2];
@@ -218,10 +234,12 @@ pub fn render(
         if console.as_ref().is_none_or(|c| c.active) && (full || repaint || pos != previous) {
             let start = Instant::now();
             let mut bands = Vec::new();
+            let mut flips = Vec::new();
             if !bundled && (full || repaint) {
                 let mut display = shared.lock().unwrap();
                 let patches = display.patches(full);
                 if let Some(patches) = patches {
+                    flips = std::mem::take(&mut display.waiting);
                     drop(display);
                     let step = bpp / 8;
                     for (x, y, width, pixels) in patches {
@@ -253,7 +271,15 @@ pub fn render(
                         decor = None;
                     }
                 }
-                let pixels = shared.lock().unwrap().desktop();
+                let pixels = {
+                    let mut display = shared.lock().unwrap();
+                    flips = std::mem::take(&mut display.waiting);
+                    if scaled {
+                        display.compose(None, 0, 0, w as u32, h as u32, true)
+                    } else {
+                        display.desktop()
+                    }
+                };
                 for row in 0..vh {
                     let src = (row * lh / vh) * lw;
                     for (col, &sx) in columns.iter().enumerate() {
@@ -283,11 +309,19 @@ pub fn render(
                     (lw, lh),
                 );
             }
-            let written = if bands.is_empty() {
+            let written = if bands.is_empty() && flips.is_empty() {
                 0
             } else {
                 fb.present(&bytes, bands)?
             };
+            // KMS present returns only after the page-flip callback. New
+            // requests arriving during the wait belong to the next snapshot.
+            if !flips.is_empty() {
+                let display = shared.lock().unwrap();
+                for pending in flips {
+                    pending.finish(&display, true);
+                }
+            }
             let count = &mut samples[full as usize];
             if *count < 8 {
                 let us = start.elapsed().as_micros();
@@ -425,12 +459,15 @@ pub fn render(
                     } else {
                         y = y.saturating_add(v).clamp(0, lh as i32 - 1)
                     }
-                    full |= display.move_focus(x - old.0, y - old.1, true);
-                    display.pointer_motion(x as u32, y as u32);
+                    let (ox, oy) = display.logical_point(old.0 as u32, old.1 as u32);
+                    let (lx, ly) = display.logical_point(x as u32, y as u32);
+                    full |= display.move_focus(lx as i32 - ox as i32, ly as i32 - oy as i32, true);
+                    display.pointer_motion(lx, ly);
                 }
                 (1, 272) if v == 1 => {
+                    let (x, y) = display.logical_point(x as u32, y as u32);
                     drop(display);
-                    manager.press(&shared, x as u32, y as u32);
+                    manager.press(&shared, x, y);
                     full = true;
                 }
                 (1, _) if action == 2 => {

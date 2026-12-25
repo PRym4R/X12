@@ -16,16 +16,45 @@ extern "C" {
 /* Draft 0.1. Use each connection from one thread at a time.
  * Constructors return NULL on failure. Close the handle once. */
 typedef struct X12 X12;
+enum { X12_CAP_SCALE=512 };
+enum { X12_CAP_DAMAGE=1024, X12_MAX_RECTS=64 };
+typedef struct { int32_t x, y; uint32_t width, height; } X12DamageRect;
+/** Require SCALE and DAMAGE. Pass 1..64 buffer-space rectangles. NULL cookie
+ * submits synchronously. A non-NULL cookie queues a PresentAsync request.
+ * The client copies the rectangle list and cookie before returning. */
+int x12_present_damage(X12 *, uint32_t window, uint32_t image, uint32_t logical_width,
+                       uint32_t logical_height, uint32_t numerator, uint32_t denominator,
+                       const X12DamageRect *rects, size_t count, const uint32_t *cookie);
+/** Physical width, height, preferred scale numerator and denominator. */
+int x12_get_output(X12 *, uint32_t out[4]);
+/** Commit a scaled buffer with logical width and height. Requires X12_CAP_SCALE. */
+int x12_present_scaled(X12 *, uint32_t window, uint32_t image, uint32_t width,
+                       uint32_t height, uint32_t numerator, uint32_t denominator);
+/** Queue a scaled frame with the same feedback contract as x12_queue_present_async. */
+int x12_queue_present_scaled(X12 *, uint32_t window, uint32_t image, uint32_t cookie,
+                             uint32_t width, uint32_t height, uint32_t numerator, uint32_t denominator);
+/** Only the caller's own surfaces contribute to this physical pixel. */
+int x12_read_output_pixel(X12 *, uint32_t x, uint32_t y, uint32_t *out);
+enum { X12_CAP_PIXELS32=256, X12_XRGB8888=1, X12_ARGB8888=2 };
+/** Requires X12_CAP_PIXELS32. Bytes B,G,R,X (ignored X) or B,G,R,A
+ * (straight alpha). Stride and length are bytes. Keep the allocation
+ * live until return. Initialize all four pixel bytes, including X (use 0).
+ * Row padding may be uninitialized. Earlier strips survive a later failure. */
+int x12_upload32(X12 *, uint32_t image, uint32_t x, uint32_t y,
+                 uint32_t width, uint32_t height, uint32_t format, size_t stride,
+                 const uint8_t *pixels, size_t length);
 /** Write width, height, maximum windows and readback pixel limit on success. */
 int x12_get_display(X12 *client, uint32_t out[4]);
 typedef struct { uint32_t type, window, a, b; } X12Event;
+enum { X12_CAP_HEADLESS_PRESENT=64, X12_BUFFER_RELEASE=6, X12_FRAME_DONE_HEADLESS=7 };
+enum { X12_CAP_KMS_PRESENT=128, X12_FRAME_PRESENTED=8, X12_FRAME_DROPPED=9 };
 enum { X12_CLICK = 1, X12_KEY = 2, X12_RESIZE = 3, X12_DRAG = 4, X12_CLOSE = 5 };
 enum { X12_OK=0, X12_FAILED=-1, X12_UNSUPPORTED=1, X12_INVALID=2,
        X12_LIMIT=3, X12_UNKNOWN=4 };
 /** Open a draft 0.1 Unix socket connection. Return NULL on failure. */
 X12 *x12_connect(const char *unix_path);
 /* Draft 0.2 opt-in. enabled is written only on success. */
-enum { X12_CAP_BITMAP=1, X12_CAP_INPUT=2, X12_CAP_EVENT_EXTENSIONS=4, X12_CAP_RGB_RECT=8 };
+enum { X12_CAP_BITMAP=1, X12_CAP_INPUT=2, X12_CAP_EVENT_EXTENSIONS=4, X12_CAP_RGB_RECT=8, X12_CAP_SHM_RGB=16, X12_CAP_REUSE_RGB=32 };
 /** Negotiate draft 0.2. Required features must be available. Write enabled bits on success. */
 X12 *x12_connect_v02(const char *unix_path, uint32_t required, uint32_t optional, uint32_t *enabled);
 /** Create a draft 0.2 window at signed logical coordinates. */
@@ -65,6 +94,11 @@ int x12_queue_fill(X12 *, uint32_t image, uint32_t x, uint32_t y,
                    uint32_t width, uint32_t height, uint32_t rgb);
 /** Queue a copy of the image into the window. */
 int x12_queue_present(X12 *, uint32_t window, uint32_t image);
+/** Requires X12_CAP_HEADLESS_PRESENT or X12_CAP_KMS_PRESENT. Drain batch replies, then two events per
+ * success via x12_next_event. Both carry window, a=image and b=cookie.
+ * Use distinct cookies until completion. KMS allows two pending frames.
+ * Only X12_FRAME_PRESENTED confirms a completed KMS flip. */
+int x12_queue_present_async(X12 *, uint32_t window, uint32_t image, uint32_t cookie);
 /** Queue an ordering barrier. */
 int x12_queue_sync(X12 *);
 /** Send queued requests before collecting their replies. */
@@ -84,7 +118,9 @@ int x12_fill(X12 *, uint32_t image, uint32_t x, uint32_t y,
              uint32_t width, uint32_t height, uint32_t rgb);
 /* pixels must point to length readable bytes, tightly packed RGB triples.
  * The call is synchronous. Earlier strips survive a later transfer error. */
-/** Upload tightly packed RGB triples synchronously. Earlier strips survive a later failure. */
+/** Upload tightly packed RGB triples synchronously. Earlier strips survive a later failure.
+ * Require RGB_RECT and offer REUSE_RGB on direct Linux Unix sockets to reuse
+ * one shared buffer for large uploads. The reply releases the writer. */
 int x12_upload_rgb(X12 *, uint32_t image, uint32_t x, uint32_t y,
                    uint32_t width, uint32_t height, const uint8_t *pixels, size_t length);
 /** Copy an image into a window. The source can then be reused. */

@@ -17,11 +17,15 @@ def receive(sock, count):
 
 
 class Client:
-    def __init__(self, stack, path, *, v02=False, max_side=1024):
+    def __init__(self, stack, path, *, v02=False, max_side=1024, features=None):
         self.sock = stack.enter_context(socket.socket(socket.AF_UNIX))
         self.sock.settimeout(4)
         self.sock.connect(str(path))
         self.seq = 0
+        if features is not None:
+            self.namespace, *limits = self.call(0, 0, 2, features, 0)
+            assert limits[-1] == features
+            return
         if v02:
             self.namespace, *limits = self.call(0, 0, 2, 2, 5)
             assert limits == [0, 2, 65536, max_side, 1, 256, 7]
@@ -29,11 +33,16 @@ class Client:
         self.namespace, *limits = self.call(0)
         assert limits == [65536, max_side, 1]
 
-    def call(self, op, *args, error=None):
+    def call(self, op, *args, error=None, pixels=b"", fds=()):
         self.seq += 1
         body = struct.pack(f">{len(args)}I", *args)
-        self.sock.sendall(HEADER.pack(b"X12\x01", 28 + len(body), 0, 0,
-                                      op, self.seq, 0) + body)
+        body += pixels
+        frame = HEADER.pack(b"X12\x01", 28 + len(body), 0, 0, op, self.seq, 0) + body
+        if fds:
+            rights = struct.pack(f"={len(fds)}i", *fds)
+            assert self.sock.sendmsg([frame[:1]], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)]) == 1
+            frame = frame[1:]
+        self.sock.sendall(frame)
         magic, n, kind, major, minor, seq, _ = HEADER.unpack(receive(self.sock, 28))
         assert (magic, major, minor, seq) == (b"X12\x01", 0, op, self.seq)
         assert 28 <= n <= 65536 and n % 4 == 0

@@ -11,7 +11,7 @@ import sys
 import tempfile
 import time
 
-from socket_client import Client, SERVER
+from socket_client import Client, SERVER, HEADER, receive
 from virtual_input import create_device
 
 
@@ -46,6 +46,61 @@ def wait(check):
 def visible(color):
     fb, mode = scanout()
     return mode == "800x600" and pixel(fb) == color
+
+
+def feedback(c, minor, window, cookie):
+    fields = HEADER.unpack(receive(c.sock, 28))
+    assert fields[:6] == (b"X12\x01", 40, 3, 2, minor, c.seq), fields
+    assert struct.unpack(">III", receive(c.sock, 12)) == (window, 1, cookie)
+
+
+def check_feedback(path, tty, peer):
+    with ExitStack() as stack:
+        c = Client(stack, path, features=128 | 512 | 1024)
+        c.sock.settimeout(10)
+        c.call(2, 1, 8, 8)
+        for i in (1, 2, 3):
+            c.call(7, i, 100*i, 50, 8, 8)
+        c.call(3, 1, 0, 0, 8, 8, 0x315599)
+        for cookie in (10, 11):
+            # Even an identical snapshot must wait for a real flip.
+            before = scanout()[0]
+            c.call(17, 1, 1, cookie)
+            feedback(c, 1, 1, cookie)
+            feedback(c, 3, 1, cookie)
+            current = scanout()[0]
+            assert before != current and pixel(current, 100, 50) == 0x315599
+
+        fcntl.ioctl(tty, 0x5606, 2)
+        wait(lambda: Path("/sys/class/tty/tty0/active").read_text().strip() == "tty2")
+        c.call(3, 1, 1, 0, 1, 1, 0x123456)
+        c.call(26, 1, 1, 12, 8, 8, 1, 1, 1, 0, 1, 1)
+        feedback(c, 1, 1, 12)
+        c.call(3, 1, 1, 0, 1, 1, 0)
+        c.call(3, 1, 2, 0, 1, 1, 0x654321)
+        # Replace a queued frame before the compositor can sample it.
+        c.sock.sendall(HEADER.pack(b"X12\x01", 72, 0, 0, 26, c.seq+1, 0)
+                       + struct.pack(">11I", 1, 1, 13, 8, 8, 1, 1, 2, 0, 1, 1))
+        feedback(c, 4, 1, 12)
+        c.seq += 1
+        assert HEADER.unpack(receive(c.sock, 28))[:6] == (b"X12\x01", 28, 1, 0, 26, c.seq)
+        feedback(c, 1, 1, 13)
+        c.call(17, 2, 1, 14)
+        feedback(c, 1, 2, 14)
+        c.call(17, 3, 1, 15, error=3)
+        assert peer.call(1) == ()
+        c.call(1)
+        fcntl.ioctl(tty, 0x5606, 1)
+        feedback(c, 3, 1, 13)
+        feedback(c, 3, 2, 14)
+        assert pixel(scanout()[0], 200, 50) == 0x315599
+        assert pixel(scanout()[0], 101, 50) == 0x123456
+        assert pixel(scanout()[0], 102, 50) == 0x654321
+        c.call(17, 3, 1, 16)
+        feedback(c, 1, 3, 16)
+        feedback(c, 3, 3, 16)
+        assert pixel(scanout()[0], 300, 50) == 0x315599
+    print("PASS: KMS feedback, unchanged content, replacement, VT backpressure and recovery")
 
 
 def check_patches(client, path):
@@ -149,6 +204,7 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
             c.call(8, 1, 1)
             fcntl.ioctl(tty, 0x5606, 1)
             wait(lambda: visible(0xAC4219))
+            check_feedback(path, tty, c)
     finally:
         server.terminate()
         server.wait(timeout=8)
@@ -157,3 +213,42 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
     wait(lambda: scanout() == original)
     assert fcntl.ioctl(tty, 0x4B3B, bytes(4)) == bytes(4)
     print("PASS: invalid mode, KMS scanout pixels, VT release, repaint and restoration")
+
+    scaled = Path(tmp) / "scaled"
+    args[2] = scaled
+    server = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                              env=dict(os.environ, X12_OUTPUT_SCALE="5/4"))
+    try:
+        wait((scaled / "display.sock").is_socket)
+        with ExitStack() as stack:
+            c = Client(stack, scaled / "display.sock", features=512 | 128 | 1024)
+            c.sock.settimeout(12)
+            assert c.call(6)[:2] == (640, 480)
+            assert c.call(21) == (800, 600, 5, 4)
+            c.call(7, 1, 8, 8, 320, 200)
+            c.call(2, 1, 640, 400)
+            c.call(3, 1, 0, 0, 640, 400, 0x137BA5)
+            c.call(3, 1, 320, 0, 320, 400, 0xAC4219)
+            c.call(24, 1, 1, 99, 320, 200, 2, 1)
+            feedback(c, 1, 1, 99)
+            feedback(c, 3, 1, 99)
+            fb = scanout()[0]
+            for x, expected in [(9, 0), (10, 0x137BA5), (209, 0x137BA5),
+                                (210, 0xAC4219), (409, 0xAC4219), (410, 0)]:
+                assert pixel(fb, x, 100) == expected
+                assert c.call(23, x, 100, 1, 1) == (expected,)
+            for cookie, start, color in [(100, 0, 0x112233), (101, 320, 0x443322)]:
+                c.call(3, 1, start, 0, 8, 8, color)
+                c.call(26, 1, 1, cookie, 320, 200, 2, 1, start, 0, 8, 8)
+                feedback(c, 1, 1, cookie)
+                feedback(c, 3, 1, cookie)
+                fb = scanout()[0]
+                for px in (10, 14, 15, 209, 210, 214, 215):
+                    assert pixel(fb, px, 10) == c.call(23, px, 10, 1, 1)[0]
+            assert pixel(fb, 14, 10) == 0x112233 and pixel(fb, 15, 10) == 0x137BA5
+            assert pixel(fb, 214, 10) == 0x443322 and pixel(fb, 215, 10) == 0xAC4219
+    finally:
+        server.terminate()
+        server.wait(timeout=8)
+    wait(lambda: scanout() == original)
+    print("PASS: 2x surface on 125% KMS output, scanout edges and feedback")

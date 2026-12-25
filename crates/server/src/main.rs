@@ -28,6 +28,7 @@ use std::{
     io::{self, Write},
     time::Instant,
 };
+use x12_wire::presentation::{Event, Outcome, Submission, Timeline};
 use x12_wire::{Frame, MAX};
 const LIMIT: u32 = 1024;
 struct Image {
@@ -37,7 +38,78 @@ struct Image {
     pixels: Vec<u32>,
 }
 
-fn upload_rgb(image: Option<&mut Image>, data: &[u8]) -> Result<Vec<u32>, u32> {
+// Store inverse opacity in the high byte so existing 0x00RRGGBB images
+// and drawing operations remain opaque without a second alpha plane.
+fn upload32(
+    image: Option<&mut Image>,
+    data: &[u8],
+    file: Option<std::fs::File>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] slot: Option<
+        &mut Option<x12_wire::shm::Consumer>,
+    >,
+) -> Result<Vec<u32>, u32> {
+    let (prefix, body) = data.split_at_checked(24).ok_or(2u32)?;
+    let mut words = prefix
+        .chunks_exact(4)
+        .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+    let [id, x, y, w, h, format] = std::array::from_fn(|_| words.next().unwrap());
+    let im = image.filter(|im| im.id == id).ok_or(4u32)?;
+    if !matches!(format, x12_wire::XRGB8888 | x12_wire::ARGB8888)
+        || x >= im.w
+        || y >= im.h
+        || w == 0
+        || h == 0
+        || w > im.w - x
+        || h > im.h - y
+    {
+        return Err(2);
+    }
+    let len = w as usize * h as usize * 4;
+    fn write(im: &mut Image, [x, y, w, h, format]: [u32; 5], mut src: impl Iterator<Item = u32>) {
+        for row in y..y + h {
+            let start = (row * im.w + x) as usize;
+            for dst in &mut im.pixels[start..start + w as usize] {
+                let p = src.next().unwrap();
+                *dst = if format == x12_wire::XRGB8888 {
+                    p & 0xffffff
+                } else {
+                    p ^ 0xff000000
+                };
+            }
+        }
+    }
+    let rect = [x, y, w, h, format];
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(slot) = slot {
+        if !body.is_empty() {
+            return Err(2);
+        }
+        if let Some(fd) = file {
+            *slot = Some(x12_wire::shm::Consumer::bind(&fd, len)?);
+        }
+        write(im, rect, slot.as_ref().ok_or(4u32)?.words(len)?);
+        return Ok(vec![]);
+    }
+    if body.len() != len {
+        return Err(2);
+    }
+    write(
+        im,
+        rect,
+        body.chunks_exact(4)
+            .map(|p| u32::from_le_bytes(p.try_into().unwrap())),
+    );
+    Ok(vec![])
+}
+
+fn upload_rgb(
+    image: Option<&mut Image>,
+    data: &[u8],
+    file: Option<std::fs::File>,
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))] slot: Option<
+        &mut Option<x12_wire::shm::Consumer>,
+    >,
+) -> Result<Vec<u32>, u32> {
     if data.len() < x12_wire::RGB_PREFIX {
         return Err(2);
     }
@@ -52,6 +124,36 @@ fn upload_rgb(image: Option<&mut Image>, data: &[u8]) -> Result<Vec<u32>, u32> {
     }
     // Validate the entire body before writing.
     let row_bytes = w as usize * 3;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(slot) = slot {
+        if !pixels.is_empty() {
+            return Err(2);
+        }
+        let len = row_bytes * h as usize;
+        if let Some(fd) = file {
+            *slot = Some(x12_wire::shm::Consumer::bind(&fd, len)?);
+        }
+        let mut colors = slot.as_ref().ok_or(4u32)?.pixels(len)?;
+        for row in y..y + h {
+            let start = row as usize * im.w as usize + x as usize;
+            for dst in &mut im.pixels[start..start + w as usize] {
+                *dst = colors.next().unwrap();
+            }
+        }
+        return Ok(vec![]);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mapping;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let pixels = if let Some(file) = file {
+        if !pixels.is_empty() {
+            return Err(2);
+        }
+        mapping = x12_wire::shm::Mapping::new(&file, row_bytes * h as usize)?;
+        mapping.bytes()
+    } else {
+        pixels
+    };
     if pixels.len() != row_bytes * h as usize {
         return Err(2);
     }
@@ -97,7 +199,15 @@ fn execute(
         }
         return Ok(vec![]);
     }
-    if data.len() % 4 != 0 || data.len() > 24 {
+    let max = if op == x12_wire::PRESENT_DAMAGE {
+        24 + 16 * x12_wire::MAX_RECTS
+    } else {
+        24
+    };
+    if data.len() % 4 != 0
+        || data.len() > max
+        || (op == x12_wire::PRESENT_DAMAGE && data.len() < 40)
+    {
         return Err(2);
     }
     let args: Vec<_> = data
@@ -110,7 +220,7 @@ fn execute(
             if id == 0 || w == 0 || h == 0 {
                 return Err(2);
             }
-            let size = session.display.lock().unwrap().size;
+            let size = session.display.lock().unwrap().native();
             let limit = size.image_limit();
             if image.is_some()
                 || w > limit
@@ -150,7 +260,7 @@ fn execute(
             if x >= im.w || y >= im.h {
                 return Err(2);
             }
-            Ok(vec![im.pixels[(y * im.w + x) as usize]])
+            Ok(vec![im.pixels[(y * im.w + x) as usize] & 0xffffff])
         }
         (5, &[id]) => {
             if image.as_ref().map(|i| i.id) != Some(id) {
@@ -175,6 +285,10 @@ fn execute(
 fn main() -> io::Result<()> {
     let start = Instant::now();
     let display = Shared::default();
+    display
+        .lock()
+        .unwrap()
+        .configure_output(display::Size::default())?;
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     if args.first().is_some_and(|a| a == "--kms") {
@@ -284,27 +398,85 @@ struct InputPort {
 }
 
 fn serve_with_input(
-    mut input: impl io::Read,
+    input: impl io::Read,
     output: impl Write,
     session: Session,
     start: Instant,
     port: Option<InputPort>,
 ) -> io::Result<()> {
+    serve_transport(
+        input,
+        output,
+        session,
+        start,
+        port,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+fn serve_transport(
+    mut input: impl io::Read,
+    output: impl Write,
+    session: Session,
+    start: Instant,
+    port: Option<InputPort>,
+    #[cfg(unix)] socket: Option<&std::os::unix::net::UnixStream>,
+) -> io::Result<()> {
     let mut output = io::BufWriter::new(output);
     let size = session.display.lock().unwrap().size;
+    let native = session.display.lock().unwrap().native();
+    let scalable = !session.display.lock().unwrap().decorated;
     let mut image = None;
+    let kms = port.is_some() && session.display.lock().unwrap().kms_feedback;
+    let timeline = Arc::new(Mutex::new(Timeline::new(
+        session.id,
+        1,
+        if kms { 2 } else { 1 },
+        u64::from(native.image_limit()).pow(2) * 4,
+    )));
     let mut last = 0;
     let mut negotiated = None;
-    while let Some(mut f) = Frame::read(&mut input)? {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let mut slot = None;
+    let shm = 0;
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    let shm = if socket.is_some() {
+        x12_wire::CAP_SHM_RGB | x12_wire::CAP_REUSE_RGB
+    } else {
+        shm
+    };
+    loop {
+        let mut read_stream = || Frame::read(&mut input).map(|f| f.map(|frame| (frame, None)));
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let next = if let Some(sock) = socket.filter(|_| negotiated.unwrap_or(0) & shm != 0) {
+            x12_wire::shm::receive(sock)?
+        } else {
+            read_stream()?
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let next = (read_stream)()?;
+        let Some((mut f, file)) = next else { break };
+        if file.is_some()
+            && (f.major != 0
+                || !matches!(
+                    f.minor,
+                    x12_wire::SHM_RGB | x12_wire::BIND_RGB | x12_wire::BIND32
+                ))
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if f.kind != 0 || f.time != 0 || f.seq <= last {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let mut feedback = None;
         let result = if last == 0 {
             if (f.major, f.minor) != (0, 0) {
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if f.data.is_empty() {
-                Ok(vec![session.id, MAX as u32, size.image_limit(), 1])
+                Ok(vec![session.id, MAX as u32, native.image_limit(), 1])
             } else if f.data.len() != 16 {
                 Err(2)
             } else {
@@ -314,11 +486,16 @@ fn serve_with_input(
                     .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
                 let [major, minor, required, optional] =
                     std::array::from_fn(|_| fields.next().unwrap());
-                let supported = x12_wire::CAP_RGB_RECT
+                let supported = shm
+                    | if kms { x12_wire::CAP_KMS_PRESENT } else { 0 }
+                    | x12_wire::CAP_RGB_RECT
+                    | x12_wire::CAP_PIXELS32
+                    | if scalable { x12_wire::CAP_DAMAGE } else { 0 }
+                    | if scalable { x12_wire::CAP_SCALE } else { 0 }
                     | if port.is_some() {
                         3 | x12_wire::CAP_EVENT_EXTENSIONS
                     } else {
-                        1
+                        1 | x12_wire::CAP_HEADLESS_PRESENT
                     };
                 if (major, minor) != (0, 2) {
                     Err(5)
@@ -337,7 +514,7 @@ fn serve_with_input(
                         0,
                         2,
                         MAX as u32,
-                        size.image_limit(),
+                        native.image_limit(),
                         1,
                         event_limit,
                         enabled,
@@ -348,6 +525,129 @@ fn serve_with_input(
             Err(1)
         } else {
             match (negotiated, f.minor) {
+                (bits, 21..=26) if bits.unwrap_or_default() & x12_wire::CAP_SCALE == 0 => Err(1),
+                (bits, 25..=26) if bits.unwrap_or_default() & x12_wire::CAP_DAMAGE == 0 => Err(1),
+                (Some(bits), x12_wire::UPLOAD32) if bits & x12_wire::CAP_PIXELS32 != 0 => upload32(
+                    image.as_mut(),
+                    &f.data,
+                    None,
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    None,
+                ),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                (Some(bits), x12_wire::BIND32 | x12_wire::REUSE32)
+                    if bits & x12_wire::CAP_PIXELS32 != 0
+                        && bits & x12_wire::CAP_REUSE_RGB != 0 =>
+                {
+                    if f.minor == x12_wire::BIND32 && file.is_none() {
+                        Err(1)
+                    } else {
+                        upload32(image.as_mut(), &f.data, file, Some(&mut slot))
+                    }
+                }
+                (_, x12_wire::UPLOAD32 | x12_wire::BIND32 | x12_wire::REUSE32) => Err(1),
+                (
+                    Some(bits),
+                    x12_wire::PRESENT_ASYNC
+                    | x12_wire::PRESENT_SCALED_ASYNC
+                    | x12_wire::PRESENT_DAMAGE_ASYNC,
+                ) if bits & x12_wire::CAP_PRESENT != 0 => {
+                    (|| {
+                        let scaled = f.minor == x12_wire::PRESENT_SCALED_ASYNC;
+                        let damage = f.minor == x12_wire::PRESENT_DAMAGE_ASYNC;
+                        if damage {
+                            if !(44..=28 + 16 * x12_wire::MAX_RECTS).contains(&f.data.len())
+                                || (f.data.len() - 28) % 16 != 0
+                            {
+                                return Err(2u32);
+                            }
+                        } else if f.data.len() != if scaled { 28 } else { 12 } {
+                            return Err(2u32);
+                        }
+                        let mut words = f
+                            .data
+                            .chunks_exact(4)
+                            .map(|v| u32::from_be_bytes(v.try_into().unwrap()));
+                        let [surface, buffer, _cookie] =
+                            std::array::from_fn(|_| words.next().unwrap());
+                        let mut args = vec![surface, buffer];
+                        args.extend(words);
+                        let present = if damage {
+                            x12_wire::PRESENT_DAMAGE
+                        } else if scaled {
+                            x12_wire::PRESENT_SCALED
+                        } else {
+                            8
+                        };
+                        let key = Submission {
+                            session: session.id,
+                            surface,
+                            buffer,
+                            serial: f.seq,
+                        };
+                        timeline
+                            .lock()
+                            .unwrap()
+                            .validate(key)
+                            .map_err(|e| match e {
+                                x12_wire::presentation::Error::Unknown => 4u32,
+                                x12_wire::presentation::Error::Invalid => 2,
+                                _ => 3,
+                            })?;
+                        if kms {
+                            let mut display = session.display.lock().unwrap();
+                            display.execute(session.id, present, &args, image.as_ref())?;
+                            {
+                                let mut state = timeline.lock().unwrap();
+                                state.submit(key).expect("validated submission");
+                                state
+                                    .notify(Event::BufferRelease(key))
+                                    .expect("snapshot copied");
+                            }
+                            // Publish acceptance and release before the compositor
+                            // can take this snapshot. Never block under the lock.
+                            let ack = Frame {
+                                kind: 1,
+                                major: 0,
+                                minor: f.minor,
+                                seq: f.seq,
+                                time: 0,
+                                data: vec![],
+                            };
+                            if port.as_ref().unwrap().outgoing.try_send(ack).is_err() {
+                                #[cfg(unix)]
+                                display.wm.shutdown(session.id);
+                            }
+                            display.wm.feedback(session.id, 1, f.data[..12].to_vec());
+                            display.waiting.push(display::Flip {
+                                key,
+                                timeline: timeline.clone(),
+                                data: f.data[..12].to_vec(),
+                            });
+                            return Ok(vec![]);
+                        }
+                        let reply = session.display.lock().unwrap().execute(
+                            session.id,
+                            present,
+                            &args,
+                            image.as_ref(),
+                        )?;
+                        // No other thread can change this session's timeline.
+                        timeline
+                            .lock()
+                            .unwrap()
+                            .submit(key)
+                            .expect("validated submission");
+                        feedback = Some((key, f.data[..12].to_vec()));
+                        Ok(reply)
+                    })()
+                }
+                (
+                    _,
+                    x12_wire::PRESENT_ASYNC
+                    | x12_wire::PRESENT_SCALED_ASYNC
+                    | x12_wire::PRESENT_DAMAGE_ASYNC,
+                ) => Err(1),
                 (Some(_), 7) if f.data.len() == 20 => {
                     let mut words = f
                         .data
@@ -367,7 +667,36 @@ fn serve_with_input(
                     }
                 }
                 (Some(bits), x12_wire::RGB_RECT) if bits & x12_wire::CAP_RGB_RECT != 0 => {
-                    upload_rgb(image.as_mut(), &f.data)
+                    upload_rgb(
+                        image.as_mut(),
+                        &f.data,
+                        None,
+                        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                        None,
+                    )
+                }
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                (Some(bits), x12_wire::BIND_RGB | x12_wire::REUSE_RGB)
+                    if bits & x12_wire::CAP_REUSE_RGB != 0 =>
+                {
+                    if f.minor == x12_wire::BIND_RGB && file.is_none() {
+                        Err(1)
+                    } else {
+                        upload_rgb(image.as_mut(), &f.data, file, Some(&mut slot))
+                    }
+                }
+                (Some(bits), x12_wire::SHM_RGB) if bits & x12_wire::CAP_SHM_RGB != 0 => {
+                    if file.is_none() {
+                        Err(1)
+                    } else {
+                        upload_rgb(
+                            image.as_mut(),
+                            &f.data,
+                            file,
+                            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                            None,
+                        )
+                    }
                 }
                 (_, x12_wire::RGB_RECT) => Err(1),
                 (Some(bits), 12) if bits & 1 == 0 => Err(1),
@@ -384,8 +713,37 @@ fn serve_with_input(
                 _ => execute(&session, &mut image, f.minor, &f.data),
             }
         };
+        if result.is_ok() && negotiated.unwrap_or(0) & x12_wire::CAP_PRESENT != 0 {
+            let mut timeline = timeline.lock().unwrap();
+            match f.minor {
+                2 => {
+                    let im = image.as_ref().unwrap();
+                    timeline
+                        .register(im.id, u64::from(im.w) * u64::from(im.h) * 4)
+                        .expect("validated image");
+                }
+                5 => timeline
+                    .destroy(u32::from_be_bytes(f.data[..4].try_into().unwrap()))
+                    .expect("released image"),
+                _ => (),
+            }
+        }
         let rejected = last == 0 && result.is_err();
-        let changed = result.is_ok() && f.major == 0 && matches!(f.minor, 8 | 9 | 11);
+        let kms_ack = kms
+            && result.is_ok()
+            && matches!(
+                f.minor,
+                x12_wire::PRESENT_ASYNC
+                    | x12_wire::PRESENT_SCALED_ASYNC
+                    | x12_wire::PRESENT_DAMAGE_ASYNC
+            );
+        let changed = kms_ack
+            || (result.is_ok()
+                && f.major == 0
+                && matches!(
+                    f.minor,
+                    8 | 9 | 11 | x12_wire::PRESENT_SCALED | x12_wire::PRESENT_DAMAGE
+                ));
         if changed {
             if let Some(tx) = port.as_ref().and_then(|p| p.repaint.as_ref()) {
                 let _ = tx.send((u16::MAX, 0, 0));
@@ -405,9 +763,11 @@ fn serve_with_input(
         f.data = words.into_iter().flat_map(u32::to_be_bytes).collect();
         f.time = start.elapsed().as_nanos() as u64;
         if let Some(port) = &port {
-            port.outgoing
-                .send(f)
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            if !kms_ack {
+                port.outgoing
+                    .send(f)
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
             if changed {
                 if let Some(tx) = &port.layout {
                     let _ = tx.try_send(());
@@ -415,6 +775,25 @@ fn serve_with_input(
             }
         } else {
             f.write(&mut output)?;
+            if let Some((key, data)) = feedback {
+                // The virtual display now owns an independent snapshot.
+                f.kind = 3;
+                f.major = 2;
+                f.data = data;
+                for (minor, event) in [
+                    (1, Event::BufferRelease(key)),
+                    (2, Event::FrameDone(key, Outcome::Headless)),
+                ] {
+                    timeline
+                        .lock()
+                        .unwrap()
+                        .notify(event)
+                        .expect("headless feedback order");
+                    f.minor = minor;
+                    f.time = start.elapsed().as_nanos() as u64;
+                    f.write(&mut output)?;
+                }
+            }
             output.flush()?;
         }
         if rejected {

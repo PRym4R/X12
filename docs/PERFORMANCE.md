@@ -114,3 +114,87 @@ The second pixel update includes the first pixel because the inactive page
 is two frames old. The first flip after a full redraw can still require
 another full copy. These counts exclude image snapshot copies, composition,
 driver traffic and wire bytes. They do not measure physical refresh rate.
+
+## Local RGB upload benchmark
+
+Run `sh tests/bench_rgb.sh` on Linux x86-64. Release build, headless Unix
+socket, Debian under QEMU TCG (3 vCPUs). Each size rotates three modes
+for three warmups and 30 timed uploads each. Time includes client setup
+of each payload and all replies. Connection, image creation, last-pixel
+verification and Present are outside the timer. Shared mode requests
+both flags and uses the normal synchronous helper including its fallback.
+
+First run, median / nearest-rank p95 in milliseconds:
+
+| RGB24 | Stream | Batch | Shared |
+| --- | --- | --- | --- |
+| 256 squared | 1.460 / 2.510 | 0.909 / 1.471 | 1.686 / 2.166 |
+| 512 squared | 5.382 / 6.411 | 3.202 / 4.050 | 6.594 / 7.748 |
+| 1024 squared | 20.811 / 23.806 | 11.934 / 13.477 | 23.785 / 25.899 |
+
+A repeat at 1024 gave medians of 21.036, 12.361 and 23.957 ms respectively.
+Batching had the lowest median throughout. Shared uploads still create
+and seal a fresh file and copy a private snapshot per call. Repeat on
+native hardware before deciding transport defaults or estimating frame rates.
+
+### Read-only mapping experiment
+
+The table above predates the mmap change. The server now converts directly
+from sealed shmem, eliminating the temporary RGB snapshot. Same QEMU guest,
+same benchmark settings, old/new then new/old. Shared medians in ms:
+
+| Side | Old A | Mapped A | Mapped B | Old B |
+| --- | ---: | ---: | ---: | ---: |
+| 256 | 1.830 | 2.157 | 1.784 | 1.801 |
+| 512 | 6.878 | 5.838 | 6.028 | 6.681 |
+| 1024 | 32.042 | 19.258 | 20.434 | 25.310 |
+
+The 1024 stream control varied from 31.445 to 21.863 ms in A.
+B used the same client binary for both servers, with stream medians
+20.291 and 21.820 ms and batch medians 11.938 and 11.869 ms.
+The 1024 shared p95 in B barely changed (28.221 vs 28.442 ms).
+No consistent benefit at 256. File creation, sealing, mapping and RGB
+conversion still happen per upload. These are emulated timings.
+
+### Reusable RGB slot
+
+The current script rotates four connections and measures getrusage on
+the client and /proc/PID/stat on the server outside the timed section.
+Server CPU estimates use coarse clock ticks. After warmup the script
+checks for a retained server mapping of the expected size after each
+size group. Two runs under TCG, median milliseconds (A / B):
+
+| Side | Stream | Batch | Sealed per upload | Reused |
+| --- | --- | --- | --- | --- |
+| 256 | 2.112 / 1.694 | 1.053 / 1.063 | 1.947 / 2.102 | 0.646 / 0.655 |
+| 512 | 6.045 / 6.589 | 3.702 / 3.998 | 5.856 / 6.307 | 2.144 / 2.199 |
+| 1024 | 23.696 / 25.003 | 13.561 / 15.173 | 20.696 / 42.141 | 7.987 / 8.539 |
+
+At 1024, reuse p95 was 8.834 / 9.359 ms. Server minor faults per upload
+fell from 49 to zero in both runs. Neither shared path recorded client
+minor faults or any major faults at this size. Mean client CPU fell
+from 16.175 / 37.077 to 1.417 / 1.527 ms, while server CPU rose from
+3.667 / 4.667 to 8.333 / 8.000 ms. The reusable path reads mutable
+colors with volatile loads. This experiment changes allocation, mapping,
+descriptor passing and pixel access together. It cannot attribute the
+speedup to page faults alone. Neither path is zero-copy end to end.
+
+### Reusable XRGB8888 versus RGB24
+
+The benchmark now rotates five connections. It prepares identical colors
+in both layouts before timing and verifies two persistent mappings.
+Each size has three warmups and 30 samples per mode. Debian, QEMU TCG,
+release build. Median upload times in milliseconds for two runs:
+
+| Side | RGB24 A / B | XRGB8888 A / B |
+| --- | --- | --- |
+| 256 | 0.727 / 0.672 | 0.622 / 0.712 |
+| 512 | 2.205 / 2.537 | 2.213 / 2.089 |
+| 1024 | 8.620 / 8.888 | 8.226 / 8.351 |
+
+At 1024 the XRGB8888 p95 was 9.377 / 9.595 ms versus 10.405 / 10.126 ms
+for RGB24. An earlier implementation using a dynamically dispatched
+iterator produced XRGB medians of 28.239 / 26.855 ms. The current generic
+loop lets Rust specialize the pixel reader for each transport.
+No consistent winner at smaller sizes. The test excludes source format
+conversion, alpha composition, Present and scanout. Repeat on native hardware.

@@ -35,6 +35,22 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(crate) fn feedback(&self, owner: u32, minor: u16, data: Vec<u8>) {
+        if let Some(tx) = self.outputs.get(&owner) {
+            let frame = Frame {
+                kind: 3,
+                major: 2,
+                minor,
+                seq: 0,
+                time: 0,
+                data,
+            };
+            if tx.try_send(frame).is_err() {
+                #[cfg(unix)]
+                self.shutdown(owner);
+            }
+        }
+    }
     #[cfg(unix)]
     pub fn attach_socket(
         &mut self,

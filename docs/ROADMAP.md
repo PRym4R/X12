@@ -1,4 +1,101 @@
-# First release and maintainer handoff
+# X12 development roadmap
+
+## Development sequence
+
+Stages describe dependencies, independently of release and wire versions.
+Unchecked items are proposed work. The existing Draft 0.2 profile stays
+compatible, including its 1:1 pixel mapping and synchronous upload replies.
+
+### 1. Baseline
+
+- [x] Software rendering, Rust and C clients, replaceable window policy,
+  headless local and SSH sessions. See the architecture checklist below.
+- [x] Reusable RGB upload slot with synchronous release. See the
+  [measurements](PERFORMANCE.md) and [wire draft](../protocol/draft-0.2.md).
+
+### 2. Buffer ownership and asynchronous presentation (current)
+
+- [x] Write a [transport-independent state machine](../protocol/presentation.md) and executable
+  traces. Identify a submission by session, surface, buffer ID and frame
+  serial. Keep file descriptors and fences out of these identifiers.
+  Specify allocation limits, rejection, destruction and disconnect.
+- [x] Deliver BufferRelease and FrameDoneHeadless for pipelined snapshot
+  submissions over stdio and plain Unix sockets. See [PresentAsync](../protocol/draft-0.2.md#presentasync-core-17).
+- [x] Deliver early release after snapshot and terminal KMS flip or drop
+  feedback. [VM checks](../tests/kms.py) cover identical frames, VT loss,
+  two pending submissions, rejection, replacement and recovery.
+- [ ] Test late release after direct scanout. A dropped frame still needs a release.
+  For each accepted submission on a live connection require exactly one
+  of each notification, in either order. Reject busy buffer reuse and
+  duplicate serials. A rejected request transfers no ownership.
+- [ ] Negotiate variable queue depths beyond the fixed KMS limit of two.
+  Verify that a stalled reader cannot stall a second session. Define
+  headless completion separately from physical display feedback.
+- [x] Define [XRGB8888 and ARGB8888](../protocol/draft-0.2.md#32-bit-uploads-core-18-19-and-20)
+  byte layout, straight alpha, stride and overflow checks. Compare all
+  256 alpha values over streamed and reusable uploads in [shm.py](../tests/shm.py).
+- [x] Capture packed C uploads independently, run exhaustive SDR blending
+  in release CI and document [alpha and import layout](../protocol/buffer-layout.md).
+- [x] Validate checked linear plane extents in the [reference model](../crates/wire/src/layout.rs).
+- [x] Validate linear two-plane geometry against independent storage bounds.
+- [x] Define [coordinate spaces](../protocol/buffer-layout.md#coordinate-transforms)
+  and test fractional tile edges and inverse hit testing in the reference model.
+- [x] Advertise one output scale and atomically commit buffer scale per frame.
+  [Input tests](../tests/scale.py) and [KMS scanout](../tests/kms.py)
+  cover a 320x200 logical surface backed by 640x400 pixels.
+- [ ] Support live scale changes and output migration without changing
+  logical hit targets.
+- [x] Track [buffer damage](../protocol/draft-0.2.md#buffer-damage-core-25-and-26)
+  as bounded half-open rectangles in buffer pixels on scaled outputs.
+  Round transformed bounds outward, clip to output and compare against
+  full repaint. Test negative origins, scale changes and a dropped frame
+  followed by partial damage. Require full refresh on an unknown baseline.
+- [ ] Replay the same submission traces on local shared memory and a
+  delayed byte stream without descriptor passing. Compare pixels, errors,
+  serials and ownership invariants. Split writes, delay replies and
+  disconnect during upload. Check cleanup and progress of a local peer.
+- [ ] Run simultaneous local and SSH clients on a visible display.
+  Measure p50/p95/p99 separately for submission, release and completion.
+
+### 3. Existing applications and input
+
+- [ ] Implement 1x/2x surface scaling in the client library before SDL.
+  Test resize, pointer mapping and output transitions.
+- [ ] Separate physical keys from focused UTF-8 text input. Define preedit
+  updates, selection offsets, commit and cancellation before exposing
+  the API. Test dead keys, multibyte text and focus loss without leaking
+  a pending composition into the next application.
+- [ ] Run an existing SDL application without edits to its source. Test
+  display, keyboard, pointer, text input, resize and shutdown.
+- [ ] Add UTF-8 clipboard transfers and a packaged Linux installation test.
+
+### 4a. GPU buffer transport
+
+- [ ] Import dma-buf with format, plane and modifier validation. Test
+  unsupported imports with software fallback.
+- [ ] Implement explicit acquire and release synchronization. A delayed
+  fence must not block unrelated clients or permit premature reuse.
+- [ ] Validate EGL and Vulkan WSI separately with real clients.
+
+### 4b. Outputs and presentation
+
+Track multi-monitor layout, fractional scaling, VRR, color management,
+HDR and direct scanout independently under [display quality](#display-quality-and-latency).
+Software output work can proceed independently of GPU import.
+
+### 5. Remote transport improvements
+
+- [ ] Add tile deltas, compression and adaptation to measured throughput.
+  Compare bytes and latency against the stage 2 stream baseline.
+- [ ] Define authenticated session recovery and test stale resource IDs,
+  expired sessions and full repaint after loss of the reference frame.
+- [ ] Explore migration between displays with different capabilities.
+
+### 6. Desktop integration
+
+- [ ] Integrate an IME using the stage 3 composition contract.
+- [ ] Test accessibility, drag-and-drop and revocable session permissions.
+- [ ] Evaluate Qt, GTK and separate X11 and Wayland compatibility servers.
 
 ## Developer onboarding
 
@@ -8,7 +105,8 @@
 - [x] Stage and remove a custom prefix, compiling hello.c via pkg-config.
 - [x] Publish a [quick start](QUICKSTART.md) in the tree and generate API docs with Doxygen.
 - [x] Add a read-only [Linux CI workflow](../.github/workflows/linux.yml).
-- [ ] Verify the first hosted Ubuntu run and time a clean checkout through `make demo`.
+- [x] Verify the [first hosted Ubuntu run](https://github.com/PRym4R/X12/actions/runs/51786611147).
+- [ ] Time a clean checkout through `make demo`.
 - [x] Add [x12-info](../crates/client/src/bin/x12-info.rs) and a [contributor guide](../CONTRIBUTING.md).
 
 ## 0.2.0 goal: standalone Linux display server
@@ -58,8 +156,7 @@ This release number is independent of the existing 0.2 wire draft.
   single-pixel changes across both KMS buffers in [kms.py](../tests/kms.py).
 - [ ] Extend incremental composition to window movement and decorated scenes.
   Measure missed refreshes and CPU cost at native resolutions.
-- [ ] Compare shared-memory and streamed rendering pixel for pixel.
-- [ ] Exercise simultaneous local and SSH clients on a visible display.
+- [x] Compare shared-memory and streamed rendering [pixel for pixel](../tests/shm.py) on Linux x86-64.
 - [ ] Repeat the two-console test on physical hardware.
 
 ## Architecture checklist (0.1.0)
@@ -163,8 +260,8 @@ uses `wm none` to disable both built-in and external window management.
   input-to-presentation latency at 60, 144, 240 and 300 Hz on capable hardware.
 - [ ] Expose output refresh ranges and test variable refresh rate (VRR)
   with fixed-refresh fallback and mixed-refresh monitors.
-- [ ] Separate logical coordinates from buffer pixels for fractional DPI
-  scaling. Test adjacent outputs at 100%, 125% and 150%.
+- [ ] Implement fractional scaling using the stage 2 coordinate model.
+  Test adjacent outputs at 100%, 125% and 150%.
 - [ ] Define color primaries, transfer functions and luminance units per
   surface. Specify an SDR default for legacy RGB clients. Add reference
   color conversions and tests for wide-gamut content and output profiles.

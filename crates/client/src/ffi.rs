@@ -179,6 +179,32 @@ pub unsafe extern "C" fn x12_upload_rgb(
         .unwrap_or(0)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn x12_upload32(
+    c: *mut Client,
+    id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    format: u32,
+    stride: usize,
+    pixels: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(client) = c.as_mut() else { return -1 };
+    if pixels.is_null() {
+        return -1;
+    }
+    if len > isize::MAX as usize {
+        return 2;
+    }
+    client
+        .upload32_raw(id, x, y, w, h, format, stride, pixels, len)
+        .err()
+        .unwrap_or(0)
+}
+
 macro_rules! batch_op {
     ($name:ident,$symbol:ident $(,$arg:ident)*)=>{
         #[no_mangle]
@@ -187,8 +213,100 @@ macro_rules! batch_op {
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_present_damage(
+    c: *mut Client,
+    window: u32,
+    image: u32,
+    w: u32,
+    h: u32,
+    num: u32,
+    den: u32,
+    rects: *const super::DamageRect,
+    count: usize,
+    cookie: *const u32,
+) -> i32 {
+    let Some(client) = c.as_mut() else { return -1 };
+    if count == 0 || count > x12_wire::MAX_RECTS {
+        return 2;
+    }
+    if rects.is_null() {
+        return -1;
+    }
+    client
+        .present_damage(
+            window,
+            image,
+            cookie.as_ref().copied(),
+            [w, h],
+            [num, den],
+            std::slice::from_raw_parts(rects, count),
+        )
+        .err()
+        .unwrap_or(0)
+}
 batch_op!(queue_fill, x12_queue_fill, image, x, y, w, h, rgb);
 batch_op!(queue_present, x12_queue_present, window, image);
+batch_op!(
+    present_scaled,
+    x12_present_scaled,
+    window,
+    image,
+    w,
+    h,
+    num,
+    den
+);
+batch_op!(
+    queue_present_scaled,
+    x12_queue_present_scaled,
+    window,
+    image,
+    cookie,
+    w,
+    h,
+    num,
+    den
+);
+#[no_mangle]
+pub unsafe extern "C" fn x12_get_output(c: *mut Client, out: *mut [u32; 4]) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).output_info() {
+        Ok(v) => {
+            out.write(v);
+            0
+        }
+        Err(e) => e,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn x12_read_output_pixel(
+    c: *mut Client,
+    x: u32,
+    y: u32,
+    out: *mut u32,
+) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).read_output_pixel(x, y) {
+        Ok(v) => {
+            out.write(v);
+            0
+        }
+        Err(e) => e,
+    }
+}
+batch_op!(
+    queue_present_async,
+    x12_queue_present_async,
+    window,
+    image,
+    cookie
+);
 batch_op!(queue_sync, x12_queue_sync);
 batch_op!(flush_batch, x12_flush_batch);
 batch_op!(next_reply, x12_next_reply);

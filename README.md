@@ -23,6 +23,24 @@ baseline and replaceable desktop policy. Our first release goal is a small
 system that another developer can build, test and extend independently.
 Longer term, we want to explore a successor to X11.
 
+## Single-output scaling
+
+Set a fixed output ratio when starting the server. The default is 1/1.
+For example, run this after building the debug server:
+
+```sh
+X12_OUTPUT_SCALE=5/4 target/debug/x12-server --listen /tmp/x12-scaled --input-stdin
+```
+
+Use a new directory. From another terminal run
+`target/debug/x12-info /tmp/x12-scaled/display.sock`. The virtual
+640x400 output reports a 512x320 logical desktop. The same setting works
+with standalone fbdev and KMS. The bundled panel demo stays fixed.
+See [scaled presentation](protocol/draft-0.2.md#single-output-scaling-core-2124)
+for client calls. Scaled output uses nearest-neighbor sampling and tracks
+[damage in buffer pixels](protocol/draft-0.2.md#buffer-damage-core-25-and-26).
+Live output scale changes and multi-output routing are pending.
+
 ## Optional DRM/KMS output (Linux x86-64)
 
 Use a disposable Linux VM with one connected, active monitor and no other
@@ -46,7 +64,7 @@ Connect a separately built client from another shell with
 follow the VT number and use the same input rules as fbdev below.
 
 The backend selects the first advertised non-interlaced mode matching
-the dimensions. One logical pixel maps to one output pixel. It copies
+the dimensions. By default one logical pixel maps to one output pixel. It copies
 software-rendered rows into the inactive one of two XRGB8888 dumb buffers.
 The renderer requests a synchronized DRM page flip and waits for its
 completion event before reusing the previous buffer. Updates repair
@@ -89,7 +107,7 @@ framebuffer. By default it does not acquire a VT or restore the previous screen.
 Keep other display servers off this device. Input is off by default and
 the standalone mode has no window decorations.
 The current mode must be packed BGR24 or BGRX32 with zero offsets, between
-640x400 and 4096x2160. The logical desktop matches the video mode.
+640x400 and 4096x2160. The logical desktop matches the video mode at 1/1.
 Query it with `x12-info`, Rust `Client::display_info()` or C
 `x12_get_display()`. The headless server and bundled QEMU demo keep
 their 640x400 canvas. Dimensions are fixed for the life of a session.

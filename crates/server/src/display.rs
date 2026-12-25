@@ -9,7 +9,41 @@ use x12_wire::{HEADER, MAX};
 pub(crate) const WIDTH: u32 = 640;
 pub(crate) const HEIGHT: u32 = 400;
 const WINDOWS: usize = 16;
+fn over(src: u32, dst: u32) -> u32 {
+    let t = src >> 24;
+    if t == 0 {
+        return src;
+    }
+    if t == 255 {
+        return dst;
+    }
+    let channel =
+        |shift: u32| (((src >> shift) & 255) * (255 - t) + ((dst >> shift) & 255) * t + 127) / 255;
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
 const TILE: u32 = ((MAX - HEADER) / 4) as u32;
+
+#[test]
+#[ignore = "exhaustive release-mode check in CI"]
+fn exhaustive_alpha() {
+    for alpha in 0..=255u32 {
+        for fg in 0..=255u32 {
+            for bg in 0..=255u32 {
+                // Independent reference: interpolate in floating point.
+                // The odd denominator rules out exact half-way ties.
+                let reference = |a: u32, b: u32| {
+                    (b as f64 + (a as f64 - b as f64) * (alpha as f64 / 255.0)).round() as u32
+                };
+                let src = ((255 - alpha) << 24) | (fg << 16) | (bg << 8) | (255 - fg);
+                let dst = (bg << 16) | (fg << 8) | (255 - bg);
+                let expected = (reference(fg, bg) << 16)
+                    | (reference(bg, fg) << 8)
+                    | reference(255 - fg, 255 - bg);
+                assert_eq!(over(src, dst), expected, "alpha={alpha} fg={fg} bg={bg}");
+            }
+        }
+    }
+}
 
 struct Window {
     chrome: controls::State,
@@ -26,10 +60,15 @@ struct Window {
     pending: Option<(u32, u32)>,
     layout_wait: Option<std::time::Instant>,
     frame: Option<std::sync::Arc<Vec<u32>>>,
+    buffer: (u32, u32),
+    ratio: (u32, u32),
 }
 
 #[derive(Default)]
 pub struct Display {
+    pub(crate) output: Option<(Size, u32, u32)>,
+    pub(crate) kms_feedback: bool,
+    pub(crate) waiting: Vec<Flip>,
     pub(crate) damage: Option<damage::Damage>,
     pub(crate) size: Size,
     #[cfg(unix)]
@@ -40,6 +79,31 @@ pub struct Display {
     stack: Vec<Window>,
     generation: u64,
     pub(crate) wm: wm::Policy,
+}
+
+pub(crate) struct Flip {
+    pub key: x12_wire::presentation::Submission,
+    pub timeline: std::sync::Arc<std::sync::Mutex<x12_wire::presentation::Timeline>>,
+    pub data: Vec<u8>,
+}
+
+impl Flip {
+    pub fn finish(self, display: &Display, shown: bool) {
+        use x12_wire::presentation::{Event, Outcome};
+        let outcome = if shown {
+            Outcome::Presented
+        } else {
+            Outcome::Dropped
+        };
+        self.timeline
+            .lock()
+            .unwrap()
+            .notify(Event::FrameDone(self.key, outcome))
+            .expect("one terminal event");
+        display
+            .wm
+            .feedback(self.key.session, if shown { 3 } else { 4 }, self.data);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -79,6 +143,51 @@ impl Window {
 }
 
 impl Display {
+    pub fn configure_output(&mut self, native: Size) -> std::io::Result<()> {
+        let bad = || std::io::Error::other("X12_OUTPUT_SCALE must be a ratio from 1/1 to 4/1");
+        let (n, d) = match std::env::var_os("X12_OUTPUT_SCALE") {
+            None => (1u32, 1u32),
+            Some(value) => {
+                let (n, d) = value
+                    .to_str()
+                    .and_then(|s| s.split_once('/'))
+                    .ok_or_else(bad)?;
+                (n.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?)
+            }
+        };
+        if d == 0 || n < d || u64::from(n) > 4 * u64::from(d) {
+            return Err(bad());
+        }
+        self.output = Some((native, n, d));
+        let (x, y) = self.logical_point(native.width - 1, native.height - 1);
+        self.size = Size {
+            width: x + 1,
+            height: y + 1,
+        };
+        Ok(())
+    }
+
+    pub fn native(&self) -> Size {
+        self.output.map_or(self.size, |o| o.0)
+    }
+    pub fn logical_point(&self, x: u32, y: u32) -> (u32, u32) {
+        let Some((_, n, d)) = self.output else {
+            return (x, y);
+        };
+        let scale = x12_wire::scale::Scale::new(n, d).unwrap();
+        let hit = |p: u32| scale.hit(i64::from(p)).unwrap() as u32;
+        (hit(x), hit(y))
+    }
+
+    fn supersede(&mut self, owner: u32, surface: u32) {
+        if let Some(i) = self
+            .waiting
+            .iter()
+            .position(|p| p.key.session == owner && p.key.surface == surface)
+        {
+            self.waiting.remove(i).finish(self, false);
+        }
+    }
     // Expire the layout barrier only. A late matching Present is still legal.
     #[cfg(unix)]
     pub(crate) fn expire_layout_wait(&mut self, now: std::time::Instant) {
@@ -194,6 +303,8 @@ impl Display {
             pending: None,
             layout_wait: None,
             frame: None,
+            buffer: (w, h),
+            ratio: (1, 1),
         });
         Ok(())
     }
@@ -217,28 +328,81 @@ impl Display {
                 self.check_create(owner, id, x, y, w, h)?;
                 self.insert_window(owner, id, x as i32, y as i32, w, h)?;
             }
-            (8, &[id, source]) => {
+            (x12_wire::GET_OUTPUT, []) => {
+                let (size, n, d) = self.output.unwrap_or((self.size, 1, 1));
+                return Ok(vec![size.width, size.height, n, d]);
+            }
+            (8, &[id, source])
+            | (x12_wire::PRESENT_SCALED, &[id, source, _, _, _, _])
+            | (x12_wire::PRESENT_DAMAGE, &[id, source, _, _, _, _, ..]) => {
                 let win = self
                     .stack
                     .iter_mut()
                     .find(|win| win.owner == owner && win.id == id)
                     .ok_or(4u32)?;
                 let im = image.filter(|i| i.id == source).ok_or(4u32)?;
-                let resize = win.pending == Some((im.w, im.h));
+                let logical = if op == 8 {
+                    (im.w, im.h)
+                } else {
+                    let (w, h, n, d) = (args[2], args[3], args[4], args[5]);
+                    let s = x12_wire::scale::Scale::new(n, d).ok_or(2u32)?;
+                    if n < d
+                        || u64::from(n) > 4 * u64::from(d)
+                        || s.buffer_pixels(w) != Some(im.w)
+                        || s.buffer_pixels(h) != Some(im.h)
+                    {
+                        return Err(2);
+                    }
+                    (w, h)
+                };
+                let ratio = if op == 8 { (1, 1) } else { (args[4], args[5]) };
+                let resize = win.pending == Some(logical);
+                let mut rects = Vec::new();
+                if op == x12_wire::PRESENT_DAMAGE {
+                    let tail = &args[6..];
+                    if tail.is_empty()
+                        || tail.len() % 4 != 0
+                        || tail.len() / 4 > x12_wire::MAX_RECTS
+                    {
+                        return Err(2);
+                    }
+                    // Validate the complete list before applying a pending resize.
+                    for r in tail.chunks_exact(4) {
+                        if r[2] == 0 || r[3] == 0 {
+                            return Err(2);
+                        }
+                        let clip = |p: u32, len: u32, max: u32| {
+                            let start = i64::from(p as i32);
+                            (
+                                start.clamp(0, i64::from(max)) as u32,
+                                (start + i64::from(len)).clamp(0, i64::from(max)) as u32,
+                            )
+                        };
+                        let (x, right) = clip(r[0], r[2], im.w);
+                        let (y, bottom) = clip(r[1], r[3], im.h);
+                        if x < right && y < bottom {
+                            rects.push([x, y, right, bottom]);
+                        }
+                    }
+                }
+                let partial = op == x12_wire::PRESENT_DAMAGE
+                    && !resize
+                    && win.frame.is_some()
+                    && win.buffer == (im.w, im.h)
+                    && u64::from(win.ratio.0) * u64::from(ratio.1)
+                        == u64::from(ratio.0) * u64::from(win.ratio.1);
                 if resize {
                     if let Some(d) = &mut self.damage {
                         d.expose(win);
                     }
-                }
-                if win.pending == Some((im.w, im.h)) {
-                    win.w = im.w;
-                    win.h = im.h;
+                    win.w = logical.0;
+                    win.h = logical.1;
                     win.x = win
                         .x
-                        .clamp(1 - im.w as i32, (self.size.width - im.w) as i32);
+                        .clamp(1 - win.w as i32, (self.size.width - win.w) as i32);
                     win.y = win
                         .y
-                        .clamp(1 - im.h as i32, (self.size.height - im.h) as i32);
+                        .clamp(1 - win.h as i32, (self.size.height - win.h) as i32);
                     win.pending = None;
                     win.layout_wait = None;
                     if let Some((x, y)) = win.layout_origin.take() {
@@ -246,16 +410,37 @@ impl Display {
                         win.y = y as i32;
                     }
                     win.finish_transition();
-                } else if (im.w, im.h) != (win.w, win.h) {
+                } else if logical != (win.w, win.h) {
                     return Err(2);
                 }
                 if win.chrome.hidden {
                     win.chrome.sprite = None;
                 }
-                if let Some(d) = &mut self.damage {
-                    d.present(win, im, resize);
+                let old_buffer = win.buffer;
+                win.buffer = (im.w, im.h);
+                win.ratio = ratio;
+                if partial {
+                    for &[x, y, right, bottom] in &rects {
+                        if let Some(d) = &mut self.damage {
+                            d.region(win, [x, y, right, bottom]);
+                        }
+                        let pixels = std::sync::Arc::make_mut(win.frame.as_mut().unwrap());
+                        for row in y..bottom {
+                            let range = (row * im.w + x) as usize..(row * im.w + right) as usize;
+                            pixels[range.clone()].copy_from_slice(&im.pixels[range]);
+                        }
+                    }
+                } else {
+                    if let Some(d) = &mut self.damage {
+                        if (im.w, im.h) != logical || op == x12_wire::PRESENT_DAMAGE {
+                            d.region(win, [0, 0, im.w, im.h]);
+                        } else {
+                            d.present(win, im, resize || old_buffer != logical);
+                        }
+                    }
+                    win.frame = Some(std::sync::Arc::new(im.pixels.clone()));
                 }
-                win.frame = Some(std::sync::Arc::new(im.pixels.clone()));
+                self.supersede(owner, id);
             }
             (9, &[id]) => {
                 let index = self
@@ -265,18 +450,20 @@ impl Display {
                     .ok_or(4u32)?;
                 self.wm.forget(owner, Some(id));
                 let removed = self.stack.remove(index);
+                self.supersede(owner, id);
                 if let Some(d) = &mut self.damage {
                     d.expose(&removed);
                 }
             }
-            (10, &[x, y, w, h]) => {
-                if !self.size.fits(x, y, w, h) {
+            (10 | x12_wire::READ_OUTPUT, &[x, y, w, h]) => {
+                let physical = op == x12_wire::READ_OUTPUT;
+                if !(if physical { self.native() } else { self.size }).fits(x, y, w, h) {
                     return Err(2);
                 }
                 if w * h > TILE {
                     return Err(3);
                 }
-                return Ok(self.snapshot(Some(owner), x, y, w, h));
+                return Ok(self.compose(Some(owner), x, y, w, h, physical));
             }
             (11, &[id, mask, title]) => {
                 let win = self
@@ -316,7 +503,7 @@ impl Display {
                     self.wm.forget(owner, Some(id));
                 }
             }
-            (6..=11, _) => return Err(2),
+            (6..=11 | 21..=23, _) => return Err(2),
             _ => return Err(1),
         }
         Ok(vec![])
@@ -334,6 +521,7 @@ impl Display {
         }
     }
     pub fn disconnect(&mut self, owner: u32) {
+        self.waiting.retain(|p| p.key.session != owner);
         self.wm.forget(owner, None);
         if let Some(d) = &mut self.damage {
             for w in self.stack.iter().filter(|w| w.owner == owner) {
@@ -345,7 +533,23 @@ impl Display {
 
     // Only the server compositor may request an unfiltered view.
     pub(crate) fn snapshot(&self, viewer: Option<u32>, x: u32, y: u32, w: u32, h: u32) -> Vec<u32> {
+        self.compose(viewer, x, y, w, h, false)
+    }
+    pub(crate) fn compose(
+        &self,
+        viewer: Option<u32>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        physical: bool,
+    ) -> Vec<u32> {
         let mut out = vec![0; (w * h) as usize];
+        let scale = self
+            .output
+            .filter(|&(_, n, d)| physical && n != d)
+            .map(|(_, n, d)| x12_wire::scale::Scale::new(n, d).unwrap());
+        let edge = |v: i32| scale.map_or(v, |s| s.physical_edge(i64::from(v)).unwrap() as i32);
         for win in &self.stack {
             if win.chrome.hidden {
                 continue;
@@ -354,18 +558,47 @@ impl Display {
                 continue;
             }
             let Some(frame) = &win.frame else { continue };
-            let left = (x as i32).max(win.x);
-            let right = ((x + w) as i32).min(win.x + win.w as i32);
+            let (wx, wy) = (edge(win.x), edge(win.y));
+            let (ex, ey) = (edge(win.x + win.w as i32), edge(win.y + win.h as i32));
+            let left = (x as i32).max(wx);
+            let right = ((x + w) as i32).min(ex);
             if left >= right {
                 continue;
             }
             let count = (right - left) as usize;
-            let sx = (left - win.x) as u32;
-            for row in (y as i32).max(win.y)..((y + h) as i32).min(win.y + win.h as i32) {
-                let sy = (row - win.y) as u32;
-                let src = (sy * win.w + sx) as usize;
+            let sx = (left - wx) as u32;
+            let (bw, bh) = win.buffer;
+            let sample = |i: u32, b: u32, extent: i32, origin: i32, logical: u32| {
+                if let Some(s) = scale.filter(|_| b == logical) {
+                    return (s.hit(i64::from(edge(origin)) + i64::from(i)).unwrap()
+                        - i64::from(origin)) as u32;
+                }
+                ((2 * i + 1) * b) / (2 * extent as u32)
+            };
+            let cols: Vec<_> = if bw == (ex - wx) as u32 {
+                Vec::new()
+            } else {
+                (sx..sx + count as u32)
+                    .map(|i| sample(i, bw, ex - wx, win.x, win.w) as usize)
+                    .collect()
+            };
+            for row in (y as i32).max(wy)..((y + h) as i32).min(ey) {
+                let sy = (row - wy) as u32;
+                let src = (sample(sy, bh, ey - wy, win.y, win.h) * bw) as usize;
                 let dst = ((row as u32 - y) * w + (left as u32 - x)) as usize;
-                out[dst..dst + count].copy_from_slice(&frame[src..src + count]);
+                if cols.is_empty() {
+                    let offset = src + sx as usize;
+                    for (d, &p) in out[dst..dst + count]
+                        .iter_mut()
+                        .zip(&frame[offset..offset + count])
+                    {
+                        *d = over(p, *d);
+                    }
+                } else {
+                    for (d, &col) in out[dst..dst + count].iter_mut().zip(&cols) {
+                        *d = over(frame[src + col], *d);
+                    }
+                }
                 if viewer.is_none() && sy < win.title && win.controls() {
                     win.paint_controls(&mut out[dst..dst + count], sx, sy);
                 }

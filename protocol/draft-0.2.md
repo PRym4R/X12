@@ -21,6 +21,16 @@ Bit value 2 enables input subscriptions (11) on sessions with an input
 port. Bit value 4 permits optional input events and trailing data on
 input-capable servers. It does not enable subscriptions by itself.
 Bit value 8 enables UploadRGB (13) independently of bitmap and input support.
+Bit value 16 enables UploadSharedRGB (14) on eligible Unix sockets.
+Bit value 32 enables BindRGB (15) and ReuseRGB (16) independently of bit 16.
+Bit value 64 enables PresentAsync (17) on headless stdio and plain Unix
+listeners only. Input and physical output profiles do not advertise it.
+Bit value 128 enables PresentAsync with KMS page-flip feedback on the
+standalone KMS listener only. Offer both bits as optional to support either.
+Bit value 256 enables 32-bit uploads independently of RGB24. Combine it
+with 32 to use the same reusable storage slot for both pixel widths.
+Bit value 512 enables single-output scaling on standalone servers.
+Bit value 1024 enables buffer damage together with bit 512.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -124,6 +134,217 @@ for a negotiated connection with a live image at least 2 × 1 pixels wide.
 const uint8_t pixels[] = {255, 0, 0, 0, 128, 255};
 int status = x12_upload_rgb(client, image, 0, 0, 2, 1, pixels, sizeof pixels);
 ```
+
+## UploadSharedRGB (core 14)
+
+On Linux x86-64, attach one SCM_RIGHTS descriptor to the first byte of
+the frame. Send only the five UploadRGB words as the payload. The descriptor
+must refer to a readable ordinary shmem memfd sealed against writes,
+growth and shrinkage. Huge-page memfds are unsupported.
+Its entire contents starting at offset zero are the packed RGB bytes.
+The server reads a private read-only mapping, converts directly into the
+image and drops the mapping before replying. UploadRGB bounds, colors, success
+reply and Present semantics apply unchanged. Missing descriptor or disabled
+operation returns 1. Invalid length or seals return 2. Multiple descriptors
+or truncated ancillary data terminate the negotiated connection.
+
+For direct Unix connections request bit 8 and offer bit 16 as optional.
+The synchronous Rust and C helpers try shared memory for uploads larger
+than one frame. They stream strips if creating the sealed file fails or
+the server returns 1. Transport failures are never retried. Batch uploads
+always stream. For SSH and other byte relays request bit 8 alone, since
+Setup only describes the server endpoint.
+
+## Reusable RGB slot (core 15 and 16)
+
+One slot belongs to each negotiated connection on Linux x86-64. Both
+requests carry only the five UploadRGB words. BindRGB attaches one
+ordinary shmem memfd as for operation 14. Populate the file and establish
+a writable shared mapping before sealing with SEAL, SHRINK, GROW and
+FUTURE_WRITE (mask 0x17). Its length must exactly match the RGB24 upload.
+Success replaces the previous slot and uploads the first contents.
+Rejected binds leave the old slot intact. Missing descriptor returns 1.
+
+ReuseRGB takes no descriptor and uploads from the bound slot. Missing
+slot returns 4 and a different byte length returns 2. Bounds, image
+ownership and Present semantics follow UploadRGB. The server reads only
+pixel values from the mapping. The client must finish writing before
+sending either request and wait for its reply before writing again.
+The reply releases the buffer for writing. Racing writes may tear that
+client's colors. No separate release event is sent. Rebinding or closing
+the session releases the retained mapping.
+
+The synchronous helpers require bit 8 and prefer optional bit 32 for
+multi-frame uploads. A length change triggers a new bind. If allocation
+or sealing fails or BindRGB returns unsupported, the helpers fall back
+to bit 16 when enabled, then to streamed RGB. Batch uploads still stream.
+
+## 32-bit uploads (core 18, 19 and 20)
+
+See the [byte-order vectors and alpha contract](buffer-layout.md).
+
+Upload32 (18) takes six big-endian u32 words: image ID, destination x,
+y, width, height and format. The rectangle must be nonempty and contained
+in the image. Exactly width × height × 4 bytes follow in top-down rows.
+The wire stride is always width × 4. Unlike the metadata, pixel words
+are little-endian on all hosts. In increasing byte-address order:
+
+| Format | Bytes | Interpretation |
+| --- | --- | --- |
+| 1 XRGB8888 | B G R X | Ignore X, always opaque |
+| 2 ARGB8888 | B G R A | Straight alpha, 0 transparent, 255 opaque |
+
+Bind32 (19) and Reuse32 (20) require bits 256 and 32. Send the same six
+words without inline pixels. Use the BindRGB descriptor rules for 19
+and no descriptor for 20. The single per-connection slot must match
+the exact byte length. Format is supplied on every request. These
+operations snapshot the bytes into the image and release the writer
+on reply. UploadRGB bounds and errors apply. Unknown formats return 2.
+
+Rust upload32 and C x12_upload32 accept a byte stride at least width × 4.
+They check (height - 1) × stride + width × 4 for overflow and sufficient
+input length. Extra bytes and row padding are never transmitted. Packed
+multi-frame inputs prefer the reusable slot when negotiated. The stream
+path sends complete rows in independently committed strips. Present only
+after all strips succeed.
+
+Present retains straight color and alpha. ReadPixel returns the original
+RGB without alpha. ReadRegion composites only the requesting client's
+windows over black. The display composites the entire stack bottom to
+top. For each encoded 8-bit channel use integer division of
+(source × A + destination × (255 - A) + 127) by 255. This is the SDR
+software reference, without linear-light conversion. Legacy drawing,
+RGB24, Fill and the initial black image are opaque. Alpha does not affect
+input hit testing. Existing snapshot and release semantics still apply.
+
+## PresentAsync (core 17)
+
+Require bit 64 or 128. Send three big-endian u32 words: window ID, image ID and
+an opaque client cookie. The u64 request sequence is the submission
+serial. Cookies may be any value. Use distinct cookies for outstanding
+submissions because the current client event API only exposes the payload.
+Window and image checks and snapshot semantics match Present (8).
+Disabled requests return 1, malformed payloads return 2, unknown resources
+return 4. Errors produce no events.
+
+The headless server commits the snapshot in request order and sends an
+empty success reply followed by two kind 3 events with major 2. Each
+echoes the submission sequence and the three request words. Minor 1
+(BufferRelease) means the server no longer reads the source image.
+Minor 2 (FrameDoneHeadless) confirms a virtual display commit only.
+The server emits both before processing the next request. There is no
+physical scanout timestamp or independent rendering worker in this profile.
+This ordering allows pipelining image edits after a submission on the
+same stream. Input subscriptions are unnecessary.
+
+With bit 128 the server admits at most two incomplete submissions per
+connection, including work already sampled for a flip. At capacity it
+returns error 3 without changing the scene or emitting events. Wait for
+a terminal event before retrying with a new sequence. Admission checks
+capacity before replacing older frames. Sync is not a presentation fence.
+
+An accepted KMS request gets an empty success reply and minor 1 release
+after the software snapshot. Exactly one terminal event follows on a
+live connection. Minor 3 (Presented) confirms the DRM page-flip callback
+for a scene containing this submission, even when unchanged or occluded.
+It does not certify visibility of individual pixels. Minor 4 (Dropped)
+means replacement by Present or PresentAsync, or window destruction,
+before the compositor took its snapshot. Inactive VTs defer flips until
+reacquisition. Release does not free a pending submission slot.
+
+All KMS events use kind 3, major 2 and echo the original three words.
+The event header sequence identifies the latest reply written, which
+may be later than the submission. Match by cookie. The header timestamp
+records server dispatch, not the hardware vblank time. A dropped event
+may precede the replacement request's reply.
+
+Use queue_present_async or x12_queue_present_async, flush the batch,
+then drain one reply per request. Collect two events per successful
+submission before starting another batch. Client event types 6 (release),
+7 (headless), 8 (presented) and 9 (dropped)
+carry window, a=image, b=cookie. Replies can interleave with feedback
+from preceding submissions. The library buffers up to 256 events.
+Transport loss cancels pending notifications. See the
+[ownership rules](presentation.md) for future delayed completion.
+
+## Single-output scaling (core 21–24)
+
+All fields are big-endian u32. These operations require bit 512. Unavailable
+operations return 1. Invalid scale, length or dimensions return 2.
+
+| Operation | Request | Successful reply |
+| --- | --- | --- |
+| 21 GetOutput | Empty | Physical width, physical height, scale numerator, denominator |
+| 22 PresentScaled | Window, image, logical width, logical height, numerator, denominator | Empty |
+| 23 ReadOutput | Physical x, y, width, height | Private composited RGB words as in ReadRegion |
+| 24 PresentScaledAsync | Window, image, cookie, logical width, logical height, numerator, denominator | Empty plus PresentAsync feedback |
+
+Operation 24 additionally requires bit 64 or 128. Feedback carries only
+the first three words. ReadOutput uses the same ownership filter and tile
+limit as ReadRegion. It excludes the cursor and other clients.
+
+Output and buffer ratios are independent and each must be between 1 and 4
+inclusive with nonzero denominator. X12_OUTPUT_SCALE selects the single
+output ratio at startup, default 1/1. GetDisplay reports logical dimensions
+including the last partially covered logical pixel. Image limits continue
+to use the native mode. Window geometry, resize events and pointer events
+are logical. Trusted pointer input is physical. Legacy Present supplies
+one buffer pixel per logical pixel. Its dimensions remain unchanged.
+
+Scaled presentation atomically validates the current or pending logical
+window size and requires each buffer dimension to equal ceil(logical size
+× buffer ratio). Failure leaves the previous frame and resize intact.
+The retained snapshot covers the entire logical rectangle. Output
+edges and pointer hits follow the [scale rules](buffer-layout.md#coordinate-transforms).
+Sample the nearest buffer pixel at each destination pixel center across
+the original unclipped rectangle. A 1:1 logical source uses inverse edge
+mapping to agree with hit testing. ReadRegion samples on the logical grid.
+This profile does not interpolate colors or support live output changes.
+
+## Buffer damage (core 25 and 26)
+
+Negotiate both 512 and 1024. PresentDamage (25) takes the six words of
+PresentScaled followed by 1 to 64 rectangles. PresentDamageAsync (26)
+uses the seven words of PresentScaledAsync followed by the same list.
+It also requires a negotiated asynchronous presentation profile. Reply,
+cookie, queue limits and feedback follow the corresponding full operation.
+Only the window, image and cookie appear in the events.
+
+Each rectangle is four big-endian words: signed i32 x and y, then
+positive u32 width and height. The frame length determines the count.
+Rectangles are half-open in **source buffer pixels** relative to the
+top-left pixel. Stride, storage offsets, logical units and output pixels
+do not enter the list. The same units apply to a future imported image.
+Compute endpoints in i64 and intersect with the buffer. Ignore empty
+intersections. Overlap and duplicates are allowed. Reject zero dimensions,
+partial records, empty lists and excessive counts with error 2 before
+mutating the snapshot or accepting a resize.
+
+The baseline is the window's last accepted snapshot, independent of the
+source image ID. Replace pixels inside the clipped union from the current
+image. Preserve all others, even if the client changed them in the image.
+First presentation, resize, different buffer dimensions or a change of
+scale ratio takes the entire source as the new baseline. Callers must
+initialize the entire image for these cases. A rejected submission has
+no effect. Dropping an accepted submission before scanout does not roll
+back its changes. Pending output damage accumulates until composition.
+After loss of the baseline send a complete image again.
+
+Map buffer damage to physical output using the same unclipped destination
+edges as sampling. For a logical-size source transform the logical edges
+directly. Otherwise floor the lower bound and ceil the upper bound in
+the scaled destination, then clip to the output. The compositor may
+repaint additional pixels from retained snapshots. Nearest-neighbor
+sampling has zero filter radius and may show stair steps on translucent
+edges. A future interpolating filter must expand repaint bounds by its
+source support before transforming them (one source pixel for bilinear)
+and filter premultiplied colors. Expansion must never copy extra source
+pixels into the snapshot.
+
+The Rust present_damage method takes an optional cookie. C callers pass
+NULL for synchronous submission or a cookie pointer for queued submission.
+Upload changed pixels separately before presenting. A damage list does
+not reduce the bytes of a preceding full-image upload.
 
 ## Migration and checks
 
