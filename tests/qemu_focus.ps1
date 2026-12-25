@@ -20,6 +20,22 @@ function Wait-X12Log([string]$Message){
     Get-Content $log
     throw "Timed out waiting for $Message"
 }
+function Wait-X12Color([byte[]]$Rgb){
+    # Look for a horizontal run in QEMU's actual RGB24 scanout.
+    $encoding = [Text.Encoding]::GetEncoding(28591)
+    $run = $encoding.GetString($Rgb) * 12
+    for ($i=0; $i -lt 12; $i++){
+        $name = "$serial-$i.ppm"
+        $file = Join-Path $dir $name
+        Send-X12Input "screendump $name"
+        if (Test-Path $file){
+            $pixels = $encoding.GetString([IO.File]::ReadAllBytes($file))
+            Remove-Item -LiteralPath $file
+            if ($pixels.Contains($run)){return}
+        }
+    }
+    throw "Missing panel color $Rgb in scanout"
+}
 function Send-X12Input([string]$Command){
     $vm.StandardInput.WriteLine($Command)
     $vm.StandardInput.Flush()
@@ -29,6 +45,8 @@ $vm=[Diagnostics.Process]::Start($start)
 $vm.BeginOutputReadLine()
 try {
     Wait-X12Log 'X12 ready'
+    Wait-X12Log 'Panel 2 synced over Unix socket'
+    Wait-X12Log 'Panel 3 synced over Unix socket'
     Send-X12Input 'sendkey spc'
     foreach($panel in 3,2){
         if($panel -eq 3){Send-X12Input 'mouse_move 100 70'}
@@ -36,8 +54,10 @@ try {
         Send-X12Input 'mouse_button 1'
         Send-X12Input 'mouse_button 0'
         Wait-X12Log "Panel $panel theme 1"
+        if ($panel -eq 3){Wait-X12Color @(0xa3,0x3b,0x54)}
         Send-X12Input 'sendkey spc'
         Wait-X12Log "Panel $panel theme 0"
+        if ($panel -eq 3){Wait-X12Color @(0x14,0x78,0x6e)}
     }
     for($i=0;$i -lt 3;$i++){Send-X12Input 'mouse_move -110 -80'}
     Send-X12Input 'mouse_button 1'

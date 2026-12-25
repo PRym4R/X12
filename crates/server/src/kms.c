@@ -1,0 +1,161 @@
+/* Single active connector, legacy modesetting, linear XRGB8888 scanout. */
+#include <errno.h>
+#include <poll.h>
+#include <time.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <xf86drm.h>
+#include <xf86drmMode.h>
+
+struct buffer {
+    uint32_t handle, fb;
+    uint64_t size;
+    unsigned char *pixels;
+};
+
+struct output {
+    int fd, active, front, pending;
+    drmModeCrtc *saved;
+    uint32_t connector;
+    struct buffer buffers[2];
+};
+
+int x12_kms_stop(struct output *o) {
+    int error = 0;
+    drmModeCrtc *c = o->saved;
+    if (o->active && drmModeSetCrtc(o->fd, c->crtc_id, c->buffer_id, c->x, c->y,
+                                   &o->connector, 1, &c->mode))
+        error = errno ? errno : EIO;
+    for (int i = 0; i < 2; i++) {
+        struct buffer *b = &o->buffers[i];
+        if (b->pixels != MAP_FAILED) munmap(b->pixels, b->size);
+        if (b->fb) drmModeRmFB(o->fd, b->fb);
+        if (b->handle) drmModeDestroyDumbBuffer(o->fd, b->handle);
+    }
+    if (c) drmModeFreeCrtc(c);
+    free(o);
+    return error;
+}
+
+struct output *x12_kms_start(int fd, uint32_t width, uint32_t height, uint32_t *pitch) {
+    if (!drmIsMaster(fd) && drmSetMaster(fd)) return NULL;
+    struct output *o = calloc(1, sizeof(*o));
+    if (!o) return NULL;
+    o->fd = fd;
+    o->buffers[0].pixels = o->buffers[1].pixels = MAP_FAILED;
+    drmModeRes *resources = drmModeGetResources(fd);
+    drmModeConnector *selected = NULL;
+    drmModeEncoder *encoder = NULL;
+    drmModeModeInfo *mode = NULL;
+    int error;
+    if (!resources) goto fail;
+    for (int i = 0; i < resources->count_connectors; i++) {
+        drmModeConnector *c = drmModeGetConnector(fd, resources->connectors[i]);
+        if (!c) goto fail;
+        if (c->connection == DRM_MODE_CONNECTED) {
+            if (selected) {
+                drmModeFreeConnector(c);
+                errno = ENOTSUP;
+                goto fail;
+            }
+            selected = c;
+        } else {
+            drmModeFreeConnector(c);
+        }
+    }
+    if (!selected || !selected->encoder_id) { errno = ENODEV; goto fail; }
+    o->connector = selected->connector_id;
+    encoder = drmModeGetEncoder(fd, selected->encoder_id);
+    if (!encoder) goto fail;
+    o->saved = drmModeGetCrtc(fd, encoder->crtc_id);
+    if (!o->saved || !o->saved->mode_valid || !o->saved->buffer_id) {
+        errno = ENOTSUP;
+        goto fail;
+    }
+    for (int i = 0; i < selected->count_modes; i++) {
+        drmModeModeInfo *m = &selected->modes[i];
+        if (m->hdisplay == width && m->vdisplay == height &&
+            !(m->flags & DRM_MODE_FLAG_INTERLACE)) {
+            mode = m;
+            break;
+        }
+    }
+    if (!mode) { errno = EINVAL; goto fail; }
+    for (int i = 0; i < 2; i++) {
+        struct buffer *b = &o->buffers[i];
+        uint32_t stride;
+        if (drmModeCreateDumbBuffer(fd, width, height, 32, 0, &b->handle, &stride, &b->size))
+            goto fail;
+        if (stride < 4 * width || stride > 32768 || b->size < (uint64_t)stride * height ||
+            (i && stride != *pitch)) {
+            errno = EOVERFLOW;
+            goto fail;
+        }
+        *pitch = stride;
+        if (drmModeAddFB(fd, width, height, 24, 32, stride, b->handle, &b->fb)) goto fail;
+        uint64_t offset;
+        if (drmModeMapDumbBuffer(fd, b->handle, &offset)) goto fail;
+        b->pixels = mmap(NULL, b->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, offset);
+        if (b->pixels == MAP_FAILED) goto fail;
+        memset(b->pixels, 0, b->size);
+    }
+    if (drmModeSetCrtc(fd, o->saved->crtc_id, o->buffers[0].fb, 0, 0, &o->connector, 1, mode))
+        goto fail;
+    o->active = 1;
+    fprintf(stderr, "KMS connector=%u crtc=%u buffers=%u,%u mode=%ux%u pitch=%u\n",
+            o->connector, encoder->crtc_id, o->buffers[0].fb, o->buffers[1].fb, width, height, *pitch);
+fail:
+    error = errno;
+    if (encoder) drmModeFreeEncoder(encoder);
+    if (selected) drmModeFreeConnector(selected);
+    if (resources) drmModeFreeResources(resources);
+    if (o->active) return o;
+    x12_kms_stop(o);
+    errno = error ? error : EIO;
+    return NULL;
+}
+
+int x12_kms_copy(struct output *o, size_t offset, const unsigned char *src, size_t len) {
+    if (o->pending) return EBUSY;
+    struct buffer *b = &o->buffers[1 - o->front];
+    if (offset > b->size || len > b->size - offset) return EOVERFLOW;
+    memcpy(b->pixels + offset, src, len);
+    return 0;
+}
+
+static void flipped(int fd, unsigned seq, unsigned sec, unsigned usec, void *data) {
+    (void)fd; (void)seq; (void)sec; (void)usec;
+    struct output *o = data;
+    o->front = 1 - o->front;
+    o->pending = 0;
+}
+
+static int64_t now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+int x12_kms_flip(struct output *o) {
+    if (o->pending) return EBUSY;
+    if (drmModePageFlip(o->fd, o->saved->crtc_id, o->buffers[1 - o->front].fb,
+                        DRM_MODE_PAGE_FLIP_EVENT, o))
+        return errno ? errno : EIO;
+    o->pending = 1;
+    drmEventContext events = { .version = 2, .page_flip_handler = flipped };
+    struct pollfd pfd = { .fd = o->fd, .events = POLLIN };
+    int64_t deadline = now_ms() + 2000;
+    while (o->pending) {
+        int64_t remaining = deadline - now_ms();
+        if (remaining <= 0) return ETIMEDOUT;
+        int result = poll(&pfd, 1, (int)remaining);
+        if (result < 0 && errno == EINTR) continue;
+        if (result < 0) return errno;
+        if (!result) return ETIMEDOUT;
+        if (!(pfd.revents & POLLIN) || drmHandleEvent(o->fd, &events)) return EIO;
+    }
+    return 0;
+}

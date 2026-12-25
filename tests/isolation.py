@@ -11,6 +11,22 @@ import time
 from socket_client import Client, HEADER, SERVER
 
 
+def after_disconnect(stack, path, timeout):
+    # The session can disappear before its writer drops the admission token.
+    deadline = time.monotonic() + timeout
+    while True:
+        with ExitStack() as attempt:
+            try:
+                client = Client(attempt, path)
+            except (EOFError, ConnectionResetError, BrokenPipeError):
+                if time.monotonic() >= deadline:
+                    raise
+            else:
+                stack.enter_context(attempt.pop_all())
+                return client
+        time.sleep(0.05)
+
+
 def command(text, expected="Input processed"):
     print(text, file=server.stdin, flush=True)
     while True:
@@ -77,7 +93,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
         active.event(1, (1, 0, 0))
         command(f"kick {victim.namespace}", "Unknown session")
         still_live(2)
-        slow = Client(stack, path)
+        slow = after_disconnect(stack, path, 3)
         assert slow.namespace != victim.namespace
         slow.call(4, 1, 0, 0, error=4)
         slow.call(2, 1, 1024, 1024)
@@ -105,14 +121,7 @@ with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
             command("space")
         still_live(4)
         # No reads from slow until the server has dropped its namespace.
-        deadline = time.monotonic() + 9
-        while True:
-            try:
-                replacement = Client(stack, path)
-                break
-            except (EOFError, ConnectionResetError, BrokenPipeError):
-                assert time.monotonic() < deadline
-                time.sleep(0.1)
+        replacement = after_disconnect(stack, path, 9)
         assert replacement.namespace != slow.namespace
         replacement.call(4, 1, 0, 0, error=4)
         still_live(5)

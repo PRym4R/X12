@@ -34,7 +34,7 @@ Each payload field is a u32. A dash means empty.
 
 | Minor | Operation | Request | Success |
 | --- | --- | --- | --- |
-| 0 | Setup | - | namespace ID, max frame 65536, max side 1024, max images 1 |
+| 0 | Setup | - | namespace ID, max frame 65536, max image side, max images 1 |
 | 1 | Sync | - | - |
 | 2 | CreateImage | id, width, height | - |
 | 3 | Fill | id, x, y, width, height, RGB | - |
@@ -58,11 +58,18 @@ GetDisplay permits discovery without changing the original Setup reply.
 
 | Minor | Operation | Request | Success |
 | --- | --- | --- | --- |
-| 6 | GetDisplay | - | width 640, height 400, max windows 16, max read pixels 16377 |
+| 6 | GetDisplay | - | logical width, logical height, max windows 16, max read pixels 16377 |
 | 7 | CreateWindow | id, x, y, width, height | - |
 | 8 | Present | window ID, image ID | - |
 | 9 | DestroyWindow | id | - |
 | 10 | ReadRegion | x, y, width, height | RGB words in row-major order |
+
+GetDisplay reports session-stable dimensions. Standalone KMS and fbdev
+use the active mode in pixels. Headless and bundled demo sessions use
+640 by 400. For both drafts, Setup advertises the maximum of 1024 and
+the two dimensions as the image side limit. CreateImage also rejects
+areas above max(1048576, display width × display height) with Limit (3).
+These are separate constraints. A full-screen image fits both.
 
 Each session reads its own layers over black. Window IDs are nonzero and unique
 among live windows. An image may have the same number. Creation stacks the

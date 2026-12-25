@@ -1,10 +1,18 @@
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod demo;
 mod display;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod evdev;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod fbdev;
 #[cfg(unix)]
 mod local;
 #[cfg(unix)]
 mod manager;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod output;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod vt;
 use std::sync::{Arc, Mutex};
 type Shared = Arc<Mutex<display::Display>>;
 struct Session {
@@ -42,7 +50,7 @@ fn upload_rgb(image: Option<&mut Image>, data: &[u8]) -> Result<Vec<u32>, u32> {
     if x >= im.w || y >= im.h || w == 0 || h == 0 || w > im.w - x || h > im.h - y {
         return Err(2);
     }
-    // Image dimensions are capped at 1024. Validate the entire body before writing.
+    // Validate the entire body before writing.
     let row_bytes = w as usize * 3;
     if pixels.len() != row_bytes * h as usize {
         return Err(2);
@@ -102,7 +110,13 @@ fn execute(
             if id == 0 || w == 0 || h == 0 {
                 return Err(2);
             }
-            if image.is_some() || w > LIMIT || h > LIMIT {
+            let size = session.display.lock().unwrap().size;
+            let limit = size.image_limit();
+            if image.is_some()
+                || w > limit
+                || h > limit
+                || w * h > (LIMIT * LIMIT).max(size.width * size.height)
+            {
                 return Err(3);
             }
             *image = Some(Image {
@@ -162,7 +176,63 @@ fn main() -> io::Result<()> {
     let start = Instant::now();
     let display = Shared::default();
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    #[cfg(unix)]
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    if args.first().is_some_and(|a| a == "--kms") {
+        if !(args.len() == 6
+            || (args.len() == 8 && args[6] == "--mouse")
+            || (args.len() == 10 && args[6] == "--mouse" && args[8] == "--keyboard"))
+            || args[4] != "--vt"
+        {
+            return Err(io::Error::other(
+                "usage: x12-server --kms NEW_DIRECTORY CARD WIDTHxHEIGHT --vt N [--mouse DEVICE [--keyboard DEVICE]]",
+            ));
+        }
+        let invalid = |_| io::ErrorKind::InvalidInput;
+        let mode = args[3].to_string_lossy();
+        let (w, h) = mode.split_once('x').ok_or(io::ErrorKind::InvalidInput)?;
+        let card = output::kms::Card {
+            path: args[2].clone().into(),
+            width: w.parse().map_err(invalid)?,
+            height: h.parse().map_err(invalid)?,
+            active: None,
+            previous: Vec::new(),
+        };
+        return demo::render(
+            output::Output::Kms(card),
+            Some(std::path::Path::new(&args[1])),
+            Some(args[5].to_string_lossy().parse().map_err(invalid)?),
+            args.get(7).map(std::path::Path::new),
+            args.get(9).map(std::path::Path::new),
+        );
+    }
+    #[cfg(not(all(feature = "kms", target_os = "linux", target_arch = "x86_64")))]
+    if args.first().is_some_and(|a| a == "--kms") {
+        return Err(io::Error::other(
+            "KMS requires a Linux x86-64 build with --features kms",
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if args.len() == 2 && args[0] == "--fbdev" {
+        return demo::standalone(std::path::Path::new(&args[1]), None, None, None);
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if (args.len() == 4
+        || (args.len() == 6 && args[4] == "--mouse")
+        || (args.len() == 8 && args[4] == "--mouse" && args[6] == "--keyboard"))
+        && args[0] == "--fbdev"
+        && args[2] == "--vt"
+    {
+        let number = args[3]
+            .to_string_lossy()
+            .parse::<u16>()
+            .map_err(|_| io::ErrorKind::InvalidInput)?;
+        return demo::standalone(
+            std::path::Path::new(&args[1]),
+            Some(number),
+            args.get(5).map(std::path::Path::new),
+            args.get(7).map(std::path::Path::new),
+        );
+    }
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if args.len() == 2 && args[0] == "--qemu-demo" {
         return demo::run(&args[1].to_string_lossy());
@@ -187,7 +257,7 @@ fn main() -> io::Result<()> {
     if !args.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: x12-server [--listen NEW_DIRECTORY [--input-stdin|--approve-stdin [WM_PATH ...]]]",
+            "usage: x12-server [--listen NEW_DIRECTORY [--input-stdin|--approve-stdin [WM_PATH ...]] | --fbdev NEW_DIRECTORY [--vt N [--mouse DEVICE [--keyboard DEVICE]]] (Linux x86-64)]",
         ));
     }
     serve(
@@ -221,6 +291,7 @@ fn serve_with_input(
     port: Option<InputPort>,
 ) -> io::Result<()> {
     let mut output = io::BufWriter::new(output);
+    let size = session.display.lock().unwrap().size;
     let mut image = None;
     let mut last = 0;
     let mut negotiated = None;
@@ -233,7 +304,7 @@ fn serve_with_input(
                 return Err(io::ErrorKind::InvalidData.into());
             }
             if f.data.is_empty() {
-                Ok(vec![session.id, MAX as u32, LIMIT, 1])
+                Ok(vec![session.id, MAX as u32, size.image_limit(), 1])
             } else if f.data.len() != 16 {
                 Err(2)
             } else {
@@ -266,7 +337,7 @@ fn serve_with_input(
                         0,
                         2,
                         MAX as u32,
-                        LIMIT,
+                        size.image_limit(),
                         1,
                         event_limit,
                         enabled,
@@ -283,7 +354,7 @@ fn serve_with_input(
                         .chunks_exact(4)
                         .map(|v| u32::from_be_bytes(v.try_into().unwrap()));
                     let [id, x, y, w, h] = std::array::from_fn(|_| words.next().unwrap());
-                    if display::fits(x, y, w, h) {
+                    if size.fits(x, y, w, h) {
                         execute(&session, &mut image, 7, &f.data)
                     } else {
                         // The private legacy placement channel only supports contained rectangles.

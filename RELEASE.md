@@ -20,7 +20,7 @@ sha256sum -c SHA256SUMS
 sh tools/check.sh
 ```
 
-The check runs 25 Rust tests, nine integration suites, renders a PNG and
+The check runs Rust tests and ten integration suites, renders a PNG and
 builds release artifacts. The approval expiry test waits 15 seconds.
 Find the server at `target/release/x12-server`, the client library at
 `target/release/libx12.a` and the snapshot at `target/display.png`.

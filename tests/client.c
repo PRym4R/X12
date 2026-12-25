@@ -17,6 +17,9 @@ int main(int argc, char **argv) {
     }
     X12 *c = x12_connect(argv[1]);
     assert(c);
+    uint32_t bounds[4];
+    assert(x12_get_display(c, bounds) == X12_OK);
+    assert(bounds[0] == 640 && bounds[1] == 400 && bounds[2] == 16 && bounds[3] == 16377);
     assert(x12_create_window(c, 7, 5, 4, 32, 24) == X12_OK);
     assert(x12_create_image(c, 9, 32, 24) == X12_OK);
     assert(x12_fill(c, 9, 0, 0, 33, 24, 0) == X12_INVALID);

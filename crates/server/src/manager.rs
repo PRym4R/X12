@@ -81,10 +81,10 @@ impl Manager {
             .collect();
         self.link.write_all(&data)
     }
-    fn layout(&mut self, ids: &[u64]) -> io::Result<Vec<[u32; 4]>> {
+    fn layout(&mut self, ids: &[u64], size: crate::display::Size) -> io::Result<Vec<[u32; 4]>> {
         let n = ids.len();
         self.request(
-            [n as u32, 0, 0, 0, 0, 0, 0, 0, 0, WIDTH, HEIGHT],
+            [n as u32, 0, 0, 0, 0, 0, 0, 0, 0, size.width, size.height],
             if self.automatic { 6 } else { 5 },
         )?;
         if self.automatic {
@@ -119,7 +119,6 @@ impl Manager {
     }
 }
 
-use crate::display::{fits, HEIGHT, WIDTH};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
@@ -156,7 +155,8 @@ impl Controller {
         if (automatic && manager.previous == ids) || (ids.is_empty() && !manager.automatic) {
             return true;
         }
-        match manager.layout(&ids) {
+        let size = state.lock().unwrap().size;
+        match manager.layout(&ids, size) {
             Ok(rects) => {
                 let ok = state.lock().unwrap().apply_layout(&ids, &rects);
                 if ok {
@@ -239,8 +239,9 @@ impl Controller {
         let mut current = controller.0.lock().unwrap();
         let mut position = (x, y);
         if let Some(wm) = current.as_mut().filter(|wm| wm.placement) {
-            match wm.exchange([owner, id, x, y, w, h, 0, 0, 0, WIDTH, HEIGHT], 2) {
-                Ok([0, left, top]) if fits(left, top, w, h) => position = (left, top),
+            let size = state.lock().unwrap().size;
+            match wm.exchange([owner, id, x, y, w, h, 0, 0, 0, size.width, size.height], 2) {
+                Ok([0, left, top]) if size.fits(left, top, w, h) => position = (left, top),
                 _ => *current = None,
             }
         }

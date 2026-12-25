@@ -1,7 +1,7 @@
 use super::{serve_with_input, InputPort, Session, Shared};
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, Read},
     sync::mpsc,
     thread,
 };
@@ -15,9 +15,49 @@ pub fn run(mode: &str) -> io::Result<()> {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     let dims: Vec<usize> = mode.split(',').filter_map(|s| s.parse().ok()).collect();
-    let &[w, h, bpp, stride] = dims.as_slice() else {
+    let Ok(mode) = dims.try_into() else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
+    render(
+        super::output::Output::Fb(File::options().write(true).open("/dev/fb0")?, mode),
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn standalone(
+    dir: &std::path::Path,
+    vt: Option<u16>,
+    mouse: Option<&std::path::Path>,
+    keyboard: Option<&std::path::Path>,
+) -> io::Result<()> {
+    let fb = File::options().write(true).open("/dev/fb0")?;
+    let mode = super::fbdev::query(&fb)?;
+    render(
+        super::output::Output::Fb(fb, mode),
+        Some(dir),
+        vt,
+        mouse,
+        keyboard,
+    )
+}
+
+pub fn render(
+    output: super::output::Output,
+    dir: Option<&std::path::Path>,
+    vt: Option<u16>,
+    mouse_path: Option<&std::path::Path>,
+    keyboard_path: Option<&std::path::Path>,
+) -> io::Result<()> {
+    let (tx, rx) = mpsc::sync_channel(128);
+    let mut console = vt
+        .map(|n| super::vt::Console::enter(n, tx.clone()))
+        .transpose()?;
+    // Drop the scanout before restoring the text console on all exit paths.
+    let mut fb = output;
+    let [w, h, bpp, stride] = fb.activate()?;
     if !(640..=4096).contains(&w)
         || !(400..=2160).contains(&h)
         || !matches!(bpp, 24 | 32)
@@ -26,29 +66,72 @@ pub fn run(mode: &str) -> io::Result<()> {
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    let mut fb = File::options().write(true).open("/dev/fb0")?;
     let shared = Shared::default();
-    shared.lock().unwrap().decorated = true;
-    let mut decor = super::display::decor::Renderer::start("/decor").ok();
+    let bundled = dir.is_none();
+    let (lw, lh) = if bundled { (640, 400) } else { (w, h) };
+    shared.lock().unwrap().size = super::display::Size {
+        width: lw as u32,
+        height: lh as u32,
+    };
+    shared.lock().unwrap().decorated = bundled;
+    let mut decor = if bundled {
+        super::display::decor::Renderer::start("/decor").ok()
+    } else {
+        None
+    };
     let keys = match decor.as_mut().and_then(|r| r.configure(&shared).ok()) {
         Some(keys) => keys,
         None => {
             decor = None;
-            eprintln!("Decorator configuration unavailable");
+            if bundled {
+                eprintln!("Decorator configuration unavailable");
+            }
             [[0; 4]; 256]
         }
     };
-    let (tx, rx) = mpsc::sync_channel(128);
+    let mut pointer = mouse_path
+        .map(|p| super::evdev::Binding::new(p, false))
+        .transpose()?;
+    let mut keys_device = keyboard_path
+        .map(|p| super::evdev::Binding::new(p, true))
+        .transpose()?;
+    let mut mouse = pointer.as_ref().map(|d| d.acquire()).transpose()?;
+    let mut keyboard = keys_device.as_ref().map(|d| d.acquire()).transpose()?;
     let start = Instant::now();
 
-    let editor = std::env::var_os("x12editor").is_some();
-    let ids: &[u32] = if editor { &[4] } else { &[2, 3] };
-    for &id in ids {
+    let editor = bundled && std::env::var_os("x12editor").is_some();
+    if let Some(path) = dir {
+        shared.lock().unwrap().track_damage();
+        super::local::graphical(path, shared.clone(), start, tx.clone(), Default::default())?;
+    } else if !editor {
+        let (signals, waits): (std::collections::VecDeque<_>, Vec<_>) =
+            (0..2).map(|_| mpsc::channel()).unzip();
+        super::local::graphical(
+            std::path::Path::new("/x12"),
+            shared.clone(),
+            start,
+            tx.clone(),
+            signals,
+        )?;
+        for (id, wait) in [2, 3].into_iter().zip(waits) {
+            let mut app = Command::new("/client")
+                .arg(id.to_string())
+                .arg("/x12/display.sock")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .spawn()?;
+            thread::spawn(move || eprintln!("Client {id} exit: {:?}", app.wait()));
+            wait.recv_timeout(std::time::Duration::from_secs(10))
+                .map_err(|_| io::ErrorKind::TimedOut)?;
+            eprintln!("Panel {id} synced over Unix socket");
+        }
+    } else {
+        let id = 4;
         let session = Session {
             id,
             display: shared.clone(),
         };
-        let mut app = Command::new(if editor { "/edit" } else { "/client" })
+        let mut app = Command::new("/edit")
             .arg(id.to_string())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -85,49 +168,84 @@ pub fn run(mode: &str) -> io::Result<()> {
         let mut d = shared.lock().unwrap();
         d.apply_initial_focus(4, 1);
     }
-    for entry in fs::read_dir("/dev/input")? {
-        let path = entry?.path();
-        if !path
-            .file_name()
-            .unwrap()
-            .to_string_lossy()
-            .starts_with("event")
-        {
-            continue;
-        }
-        let mut device = File::open(path)?;
-        let tx = tx.clone();
-        thread::spawn(move || {
-            let mut b = [0u8; 24];
-            while device.read_exact(&mut b).is_ok() {
-                let kind = u16::from_le_bytes([b[16], b[17]]);
-                let code = u16::from_le_bytes([b[18], b[19]]);
-                let v = i32::from_le_bytes(b[20..24].try_into().unwrap());
-                if tx.send((kind, code, v)).is_err() {
-                    break;
-                }
+    if bundled {
+        for entry in fs::read_dir("/dev/input")? {
+            let path = entry?.path();
+            if !path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("event")
+            {
+                continue;
             }
-        });
+            let mut device = File::open(path)?;
+            let tx = tx.clone();
+            thread::spawn(move || {
+                let mut b = [0u8; 24];
+                while device.read_exact(&mut b).is_ok() {
+                    let kind = u16::from_le_bytes([b[16], b[17]]);
+                    let code = u16::from_le_bytes([b[18], b[19]]);
+                    let v = i32::from_le_bytes(b[20..24].try_into().unwrap());
+                    if tx.send((kind, code, v)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
     }
-
-    let (mut x, mut y) = (320i32, 200i32);
+    let (mut x, mut y) = ((lw / 2) as i32, (lh / 2) as i32);
 
     let mut bytes = vec![0; stride * h];
     let scale = (w / 8).min(h / 5);
-    let (vw, vh) = (scale * 8, scale * 5);
+    let (vw, vh) = if bundled {
+        (scale * 8, scale * 5)
+    } else {
+        (w, h)
+    };
     let mut scene = vec![0; stride * h];
     let manager = shared.lock().unwrap().controller.clone();
     let mut modifiers = 0u32;
     let mut full = true;
-    let mut previous = (320usize, 200usize);
+    let mut repaint = false;
+    let mut previous = (x as usize, y as usize);
     let mut samples = [0; 2];
     let origin = (h - vh) / 2 * stride + (w - vw) / 2 * (bpp / 8);
-    let columns: Vec<_> = (0..vw).map(|col| col * 640 / vw).collect();
+    let columns: Vec<_> = (0..vw).map(|col| col * lw / vw).collect();
     eprintln!("X12 ready");
     loop {
         let pos = (x as usize, y as usize);
-        if full || pos != previous {
+        if console.as_ref().is_none_or(|c| c.active) && (full || repaint || pos != previous) {
             let start = Instant::now();
+            let mut bands = Vec::new();
+            if !bundled && (full || repaint) {
+                let mut display = shared.lock().unwrap();
+                let patches = display.patches(full);
+                if let Some(patches) = patches {
+                    drop(display);
+                    let step = bpp / 8;
+                    for (x, y, width, pixels) in patches {
+                        for (dy, row) in pixels.chunks_exact(width as usize).enumerate() {
+                            let offset = (y as usize + dy) * stride + x as usize * step;
+                            let range = offset..offset + row.len() * step;
+                            let dst = &mut scene[range.clone()];
+                            let mut changed = false;
+                            for (pixel, rgb) in dst.chunks_exact_mut(step).zip(row) {
+                                let value = rgb.to_le_bytes();
+                                if pixel != &value[..step] {
+                                    pixel.copy_from_slice(&value[..step]);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                bands.push(range);
+                            }
+                        }
+                    }
+                } else {
+                    full = true;
+                }
+            }
             if full {
                 if let Some(renderer) = decor.as_mut() {
                     if let Err(err) = renderer.refresh(&shared) {
@@ -137,7 +255,7 @@ pub fn run(mode: &str) -> io::Result<()> {
                 }
                 let pixels = shared.lock().unwrap().desktop();
                 for row in 0..vh {
-                    let src = (row * 400 / vh) * 640;
+                    let src = (row * lh / vh) * lw;
                     for (col, &sx) in columns.iter().enumerate() {
                         let p = pixels[src + sx].to_le_bytes();
                         let at = origin + row * stride + col * (bpp / 8);
@@ -146,24 +264,30 @@ pub fn run(mode: &str) -> io::Result<()> {
                 }
             }
             // Restore only scanlines touched by the old or new sprite.
-            let bands = if full {
-                [0..scene.len(), 0..0]
-            } else {
-                damage(previous.1, pos.1, vh, h, stride)
-            };
+            if full {
+                bands.push(0..scene.len());
+            } else if pos != previous {
+                bands.extend(damage(previous.1, pos.1, vh, h, stride, lh));
+            }
+            let bands = super::output::repair(&bands, &[]);
             for band in &bands {
                 bytes[band.clone()].copy_from_slice(&scene[band.clone()]);
             }
-            cursor(&mut bytes[origin..], stride, bpp / 8, (vw, vh), pos);
-            let mut written = 0;
-            for band in bands {
-                if band.is_empty() {
-                    continue;
-                }
-                fb.seek(SeekFrom::Start(band.start as u64))?;
-                fb.write_all(&bytes[band.clone()])?;
-                written += band.len();
+            if bundled || mouse.is_some() {
+                cursor(
+                    &mut bytes[origin..],
+                    stride,
+                    bpp / 8,
+                    (vw, vh),
+                    pos,
+                    (lw, lh),
+                );
             }
+            let written = if bands.is_empty() {
+                0
+            } else {
+                fb.present(&bytes, bands)?
+            };
             let count = &mut samples[full as usize];
             if *count < 8 {
                 let us = start.elapsed().as_micros();
@@ -172,9 +296,79 @@ pub fn run(mode: &str) -> io::Result<()> {
             }
             previous = pos;
             full = false;
+            repaint = false;
         }
-        let Ok(first) = rx.recv() else { break };
-        for (kind, code, v) in std::iter::once(first).chain(rx.try_iter().take(127)) {
+        let mut events = Vec::new();
+        if mouse.is_some() || keyboard.is_some() {
+            if let Some(lost_keys) =
+                super::evdev::read(mouse.as_mut(), keyboard.as_mut(), &mut events)?
+            {
+                if lost_keys {
+                    keyboard = None;
+                    keys_device = None;
+                    modifiers = 0;
+                    events.retain(|&(kind, code, _)| kind != 1 || code == 272);
+                    eprintln!("Disconnected keyboard");
+                } else {
+                    mouse = None;
+                    pointer = None;
+                    shared.lock().unwrap().cancel_drag();
+                    events.retain(|&(kind, code, _)| kind == 1 && code != 272);
+                    eprintln!("Disconnected mouse");
+                }
+                full = true;
+            }
+            if events.is_empty() {
+                if let Ok(event) = rx.recv_timeout(std::time::Duration::from_millis(8)) {
+                    events.push(event);
+                }
+            }
+        } else if let Ok(event) = rx.recv() {
+            events.push(event);
+        } else {
+            break;
+        }
+        // Consume the entire device batch before acknowledging a VT release.
+        for (kind, code, v) in events.into_iter().chain(rx.try_iter().take(127)) {
+            if kind == super::vt::SIGNAL {
+                if let Some(c) = console.as_mut() {
+                    if code == super::vt::REBIND {
+                        if c.active {
+                            super::evdev::retry(mouse_path, false, &mut pointer, &mut mouse);
+                            super::evdev::retry(
+                                keyboard_path,
+                                true,
+                                &mut keys_device,
+                                &mut keyboard,
+                            );
+                            full = true;
+                        }
+                        continue;
+                    }
+                    drop(keyboard.take());
+                    modifiers = 0;
+                    if mouse.take().is_some() {
+                        shared.lock().unwrap().cancel_drag();
+                    }
+                    if c.active {
+                        fb.pause()?;
+                    }
+                    if !c.handle(code)? {
+                        return Ok(());
+                    }
+                    if c.active && fb.resume()? != [w, h, bpp, stride] {
+                        return Err(io::Error::other(
+                            "Framebuffer mode changed during VT switch",
+                        ));
+                    }
+                    if c.active {
+                        keyboard = keys_device.as_ref().map(|d| d.acquire()).transpose()?;
+                        mouse = pointer.as_ref().map(|d| d.acquire()).transpose()?;
+                    }
+                    full = true;
+                }
+                continue;
+            }
             let mut display = shared.lock().unwrap();
             let [mut action, dx, dy, flags] = keys.get(code as usize).copied().unwrap_or_default();
             if kind == 1 {
@@ -183,6 +377,8 @@ pub fn run(mode: &str) -> io::Result<()> {
                     54 => 2,
                     29 => 4,
                     97 => 8,
+                    56 if keyboard.is_some() => 16,
+                    100 if keyboard.is_some() => 32,
                     _ => 0,
                 };
                 if flag != 0 {
@@ -192,6 +388,19 @@ pub fn run(mode: &str) -> io::Result<()> {
                         modifiers |= flag
                     }
                     continue;
+                }
+                if keyboard.is_some() && modifiers & 12 != 0 && modifiers & 48 != 0 {
+                    if v == 1 && code == 1 {
+                        return Ok(());
+                    }
+                    if (59..=68).contains(&code) {
+                        if v == 1 {
+                            if let Some(c) = console.as_ref() {
+                                c.switch(code - 58)?;
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if code < 256 && flags & 1 == 0 && v != 0 {
                     let state = 1
@@ -207,13 +416,14 @@ pub fn run(mode: &str) -> io::Result<()> {
                 action = 0;
             }
             match (kind, code) {
+                (u16::MAX, _) if !bundled => repaint = true,
                 (u16::MAX, _) => full = true,
                 (2, 0 | 1) => {
                     let old = (x, y);
                     if code == 0 {
-                        x = (x + v).clamp(0, 639)
+                        x = x.saturating_add(v).clamp(0, lw as i32 - 1)
                     } else {
-                        y = (y + v).clamp(0, 399)
+                        y = y.saturating_add(v).clamp(0, lh as i32 - 1)
                     }
                     full |= display.move_focus(x - old.0, y - old.1, true);
                     display.pointer_motion(x as u32, y as u32);
@@ -273,10 +483,11 @@ fn cursor(
     step: usize,
     (w, h): (usize, usize),
     (x, y): (usize, usize),
+    (lw, lh): (usize, usize),
 ) {
-    let left = (x * w).div_ceil(640);
-    let top = (y * h).div_ceil(400);
-    let height = (16 * h).div_ceil(400);
+    let left = (x * w).div_ceil(lw);
+    let top = (y * h).div_ceil(lh);
+    let height = (16 * h).div_ceil(lh);
     for j in 0..height.min(h - top) {
         let right = j / 2;
         for i in 0..(right + 1).min(w - left) {
@@ -299,13 +510,13 @@ fn cursor_has_stable_outline() {
         for x in 100usize..110 {
             let left = (x * 1024).div_ceil(640);
             buf.fill(0);
-            cursor(&mut buf, stride, step, (1024, 640), (x, 0));
+            cursor(&mut buf, stride, step, (1024, 640), (x, 0), (640, 400));
             let p = 12 * stride + left * step;
             assert_eq!(&buf[p..p + 3], &[0x28, 0x18, 0x10]);
             assert_eq!(&buf[p + step..p + step + 3], &[255; 3]);
             assert_eq!(buf[p - step], 0);
         }
-        cursor(&mut buf, stride, step, (1024, 640), (639, 399));
+        cursor(&mut buf, stride, step, (1024, 640), (639, 399), (640, 400));
     }
 }
 
@@ -316,10 +527,11 @@ fn damage(
     vh: usize,
     h: usize,
     stride: usize,
+    lh: usize,
 ) -> [std::ops::Range<usize>; 2] {
     let band = |y: usize| {
-        let top = (y * vh).div_ceil(400);
-        let end = vh.min(top + (16 * vh).div_ceil(400));
+        let top = (y * vh).div_ceil(lh);
+        let end = vh.min(top + (16 * vh).div_ceil(lh));
         let margin = (h - vh) / 2;
         (margin + top) * stride..(margin + end) * stride
     };
@@ -341,7 +553,10 @@ fn incremental_matches_full_render() {
         let mut scene = vec![0x77; h * stride];
         let mut expected = scene.clone();
         let mut old = (0, 0);
-        cursor(&mut scene[origin..], stride, step, (w, vh), old);
+        cursor(&mut scene[origin..], stride, step, (w, vh), old, (640, 400));
+        let mut pages = [scene.clone(), vec![0; scene.len()]];
+        let mut back = 1;
+        let mut previous = [0..scene.len(), 0..0];
         for pos in [
             (1, 0),
             (3, 3),
@@ -351,14 +566,27 @@ fn incremental_matches_full_render() {
             (320, 200),
             (0, 0),
         ] {
-            let bands = damage(old.1, pos.1, vh, h, stride);
-            for band in bands {
-                scene[band].fill(0x77);
+            let bands = damage(old.1, pos.1, vh, h, stride, 400);
+            for band in &bands {
+                scene[band.clone()].fill(0x77);
             }
-            cursor(&mut scene[origin..], stride, step, (w, vh), pos);
+            cursor(&mut scene[origin..], stride, step, (w, vh), pos, (640, 400));
             expected.fill(0x77);
-            cursor(&mut expected[origin..], stride, step, (w, vh), pos);
+            cursor(
+                &mut expected[origin..],
+                stride,
+                step,
+                (w, vh),
+                pos,
+                (640, 400),
+            );
             assert!(scene == expected);
+            for band in super::output::repair(&bands, &previous) {
+                pages[back][band.clone()].copy_from_slice(&scene[band]);
+            }
+            assert!(pages[back] == expected);
+            previous = bands;
+            back = 1 - back;
             old = pos;
         }
     }

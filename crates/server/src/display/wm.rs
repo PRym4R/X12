@@ -1,4 +1,4 @@
-use super::{Display, HEIGHT, WIDTH};
+use super::{Display, Size};
 use std::{collections::HashMap, sync::mpsc::SyncSender};
 use x12_wire::Frame;
 
@@ -136,19 +136,25 @@ impl Hit {
     }
     pub fn clipped(self) -> bool {
         let [_, _, x, y, w, h, ..] = self.fields;
-        !super::fits(x, y, w, h)
+        !self.size().fits(x, y, w, h)
+    }
+    fn size(self) -> Size {
+        Size {
+            width: self.fields[9],
+            height: self.fields[10],
+        }
     }
     pub fn valid(self, [flags, x, y]: [u32; 3]) -> bool {
         let [_, _, _, _, w, h, _, ly, title, _, _] = self.fields;
         flags <= 7
             && (flags & 4 == 0 || (flags & 1 != 0 && ly < title))
-            && (super::fits(x, y, w, h) || (x, y) == (self.fields[2], self.fields[3]))
+            && (self.size().fits(x, y, w, h) || (x, y) == (self.fields[2], self.fields[3]))
     }
 }
 
 impl Display {
     pub fn hit(&self, x: u32, y: u32) -> Option<Hit> {
-        if x >= WIDTH || y >= HEIGHT {
+        if x >= self.size.width || y >= self.size.height {
             return None;
         }
         let (x, y) = (x as i32, y as i32);
@@ -175,8 +181,8 @@ impl Display {
                 (x - win.x) as u32,
                 (y - win.y) as u32,
                 if self.wm.unmanaged { 0 } else { win.title },
-                WIDTH,
-                HEIGHT,
+                self.size.width,
+                self.size.height,
             ],
         })
     }
@@ -251,13 +257,13 @@ impl Display {
         if w.chrome.restore.is_some() || w.mask & 4 == 0 || w.pending.is_some() {
             return;
         }
-        let width = (w.w as i32)
-            .saturating_add(dx)
-            .clamp(self.wm.geometry.minimum.0.min(w.w) as i32, WIDTH as i32)
-            as u32;
+        let width = (w.w as i32).saturating_add(dx).clamp(
+            self.wm.geometry.minimum.0.min(w.w) as i32,
+            self.size.width as i32,
+        ) as u32;
         let height = (w.h as i32).saturating_add(dy).clamp(
             self.wm.geometry.minimum.1.min(w.h).max(w.title) as i32,
-            HEIGHT as i32,
+            self.size.height as i32,
         ) as u32;
         if (width, height) != (w.w, w.h) && self.wm.emit(target, 3, width, height) {
             w.propose(width, height);
@@ -296,7 +302,7 @@ impl Display {
             else {
                 return;
             };
-            let (width, height) = preview(win, dx, dy, self.wm.geometry);
+            let (width, height) = preview(win, dx, dy, self.wm.geometry, self.size);
             self.resize_focus(
                 (width as i32) - (win.w as i32),
                 (height as i32) - (win.h as i32),
@@ -360,8 +366,14 @@ impl Display {
             if win.chrome.restore.is_some() {
                 return false;
             }
-            win.x = win.x.saturating_add(dx).clamp(0, (WIDTH - win.w) as i32);
-            win.y = win.y.saturating_add(dy).clamp(0, (HEIGHT - win.h) as i32);
+            win.x = win
+                .x
+                .saturating_add(dx)
+                .clamp(0, (self.size.width - win.w) as i32);
+            win.y = win
+                .y
+                .saturating_add(dy)
+                .clamp(0, (self.size.height - win.h) as i32);
             return true;
         }
         false
@@ -373,11 +385,11 @@ impl Display {
             .rev()
             .find(|w| !w.chrome.hidden && w.frame.is_some())
             .filter(|w| Some((w.owner, w.id)) == self.wm.focus)?;
-        if !super::fits(w.x as u32, w.y as u32, w.w, w.h) {
+        if !self.size.fits(w.x as u32, w.y as u32, w.w, w.h) {
             return None;
         }
         let (width, height, flags) = if let Some((dx, dy)) = self.wm.corner {
-            let (a, b) = preview(w, dx, dy, self.wm.geometry);
+            let (a, b) = preview(w, dx, dy, self.wm.geometry, self.size);
             (a, b, 1)
         } else {
             (
@@ -393,12 +405,12 @@ impl Display {
         Some([w.x as u32, w.y as u32, width, height, w.title, flags])
     }
     pub fn desktop(&self) -> Vec<u32> {
-        let mut p = self.snapshot(None, 0, 0, WIDTH, HEIGHT);
+        let mut p = self.snapshot(None, 0, 0, self.size.width, self.size.height);
         if let Some((key, rects)) = &self.overlay {
             if Some(*key) == self.overlay_key() {
                 for &[x, y, w, h, rgb] in rects {
                     for row in y..y + h {
-                        let i = (row * WIDTH + x) as usize;
+                        let i = (row * self.size.width + x) as usize;
                         p[i..i + w as usize].fill(rgb);
                     }
                 }
@@ -409,13 +421,20 @@ impl Display {
     }
 }
 
-fn preview(win: &super::Window, dx: i32, dy: i32, policy: Geometry) -> (u32, u32) {
-    let width = (win.w as i32)
-        .saturating_add(dx)
-        .clamp(win.w.min(policy.minimum.0) as i32, WIDTH as i32 - win.x);
+fn preview(
+    win: &super::Window,
+    dx: i32,
+    dy: i32,
+    policy: Geometry,
+    size: super::Size,
+) -> (u32, u32) {
+    let width = (win.w as i32).saturating_add(dx).clamp(
+        win.w.min(policy.minimum.0) as i32,
+        size.width as i32 - win.x,
+    );
     let height = (win.h as i32).saturating_add(dy).clamp(
         win.h.min(policy.minimum.1).max(win.title) as i32,
-        HEIGHT as i32 - win.y,
+        size.height as i32 - win.y,
     );
     (width as u32, height as u32)
 }

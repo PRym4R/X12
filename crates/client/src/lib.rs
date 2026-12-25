@@ -18,14 +18,25 @@ pub struct Event {
     pub b: u32,
 }
 
+/// Validated values from a draft 0.2 Setup reply for this connection.
+#[derive(Clone, Copy, Debug)]
+pub struct Setup {
+    pub namespace: u32,
+    pub version: (u32, u32),
+    pub frame_bytes: u32,
+    pub image_side: u32,
+    pub image_count: u32,
+    pub event_bytes: u32,
+    pub features: u32,
+}
+
 pub struct Client {
     reader: Box<dyn Read>,
     writer: Box<dyn Write>,
     seq: u64,
     events: VecDeque<Event>,
     failed: bool,
-    capabilities: Option<u32>,
-    event_limit: usize,
+    setup: Option<Setup>,
     image: Option<(u32, u32, u32)>,
     batch: batch::Batch,
     partial: Vec<u8>,
@@ -37,6 +48,12 @@ fn word(bytes: &[u8]) -> u32 {
 }
 
 impl Client {
+    /// Logical width, height, window limit and maximum readback pixels.
+    pub fn display_info(&mut self) -> Result<[u32; 4], i32> {
+        let reply = self.call(6, &[], 16)?;
+        Ok(std::array::from_fn(|i| word(&reply[4 * i..])))
+    }
+
     pub fn open(reader: impl Read + 'static, writer: impl Write + 'static) -> Result<Self, i32> {
         Self::connect(reader, writer, None)
     }
@@ -48,8 +65,12 @@ impl Client {
     ) -> Result<Self, i32> {
         Self::connect(reader, writer, Some((required, optional)))
     }
+    /// Legacy connections do not negotiate a draft 0.2 profile.
+    pub fn setup(&self) -> Option<Setup> {
+        self.setup
+    }
     pub fn capabilities(&self) -> Option<u32> {
-        self.capabilities
+        self.setup.map(|s| s.features)
     }
     fn connect(
         reader: impl Read + 'static,
@@ -62,8 +83,7 @@ impl Client {
             seq: 0,
             events: VecDeque::new(),
             failed: false,
-            capabilities: None,
-            event_limit: 12,
+            setup: None,
             image: None,
             batch: Default::default(),
             partial: Vec::new(),
@@ -87,8 +107,15 @@ impl Client {
             {
                 return Err(-1);
             }
-            c.capabilities = Some(bits);
-            c.event_limit = event as usize;
+            c.setup = Some(Setup {
+                namespace: id,
+                version: (major, minor),
+                frame_bytes: max,
+                image_side: side,
+                image_count: images,
+                event_bytes: event,
+                features: bits,
+            });
         } else {
             c.call(0, &[], 16)?;
         }
@@ -136,12 +163,13 @@ impl Client {
             || f.kind != 3
             || f.major != 1
             || f.seq != self.seq
-            || f.data.len() > self.event_limit
-            || self.capabilities.is_some_and(|bits| bits & 2 == 0)
+            || f.data.len() > self.setup.map_or(12, |s| s.event_bytes as usize)
+            || self.capabilities().is_some_and(|bits| bits & 2 == 0)
         {
             return Err(-1);
         }
-        let extended = self.capabilities.unwrap_or_default() & x12_wire::CAP_EVENT_EXTENSIONS != 0;
+        let extended =
+            self.capabilities().unwrap_or_default() & x12_wire::CAP_EVENT_EXTENSIONS != 0;
         if extended && f.minor & x12_wire::OPTIONAL_EVENT != 0 {
             return Ok(None);
         }
@@ -249,7 +277,7 @@ impl Client {
         if self.failed {
             return Err(-1);
         }
-        if self.capabilities.unwrap_or_default() & x12_wire::CAP_RGB_RECT == 0 {
+        if self.capabilities().unwrap_or_default() & x12_wire::CAP_RGB_RECT == 0 {
             return Err(1);
         }
         let (_, iw, ih) = self.image.filter(|v| v.0 == id).ok_or(4)?;

@@ -29,8 +29,13 @@ to stop. See target/qemu/interactive.log for startup and click diagnostics.
 
 Click a panel to focus it. An orange line marks the focused panel.
 Space toggles its colors. Click the background to clear focus.
-The server launches two instances of examples/palette.c over separate
-pipes. Each handles events even while waiting for drawing replies.
+The server binds /x12/display.sock in a new private directory and launches
+two instances of examples/palette.c with that socket path. Each connects
+using x12_connect and handles events even while waiting for drawing replies.
+The first two connections are reserved by convention for the bundled panels
+in this single-user guest. Their initial Sync replies order startup.
+The editor boot mode still uses pipes. The focus test checks panel colors
+in QEMU scanout after mouse and keyboard events.
 Panel 2 also draws the desktop background. Closing the landscape app also removes its desktop background.
 
 Run the end-to-end focus test on Windows after building the guest.

@@ -98,3 +98,19 @@ do not provide this Unix readiness interface.
 See tests/client.c for a poll-driven example. The Rust Unix tests fragment
 events and errors one byte at a time and check every serialized RGB strip
 after forcing socket backpressure.
+## Standalone scanout writes
+
+In the Debian bochs-drm VM, run the [KMS test](../tests/kms.py) without
+input at 800x600 with an XRGB8888 pitch of 3200 bytes. The renderer logs
+the number of bytes copied into the target buffer for its first updates.
+
+| Observed update | Bytes written |
+| --- | ---: |
+| Initial full frame | 1,920,000 |
+| Repeated color changes in a 64x64 window after both pages are initialized | 16,384 |
+| Second of two adjacent single-pixel changes | 8 |
+
+The second pixel update includes the first pixel because the inactive page
+is two frames old. The first flip after a full redraw can still require
+another full copy. These counts exclude image snapshot copies, composition,
+driver traffic and wire bytes. They do not measure physical refresh rate.

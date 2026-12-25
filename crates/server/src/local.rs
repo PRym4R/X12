@@ -79,9 +79,48 @@ pub fn listen(
     approval: bool,
     managers: Vec<std::path::PathBuf>,
 ) -> io::Result<()> {
+    let listener = bind(dir)?;
+    accept(listener, display, start, input, approval, managers, None)
+}
+
+fn bind(dir: &Path) -> io::Result<UnixListener> {
     // Refuse existing directories and never unlink someone else's socket.
     DirBuilder::new().mode(0o700).create(dir)?;
-    let listener = UnixListener::bind(dir.join("display.sock"))?;
+    UnixListener::bind(dir.join("display.sock"))
+}
+
+struct Screen {
+    repaint: mpsc::SyncSender<(u16, u16, i32)>,
+    startup: std::collections::VecDeque<mpsc::Sender<()>>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+pub fn graphical(
+    dir: &Path,
+    display: Shared,
+    start: Instant,
+    repaint: mpsc::SyncSender<(u16, u16, i32)>,
+    startup: std::collections::VecDeque<mpsc::Sender<()>>,
+) -> io::Result<()> {
+    let listener = bind(dir)?;
+    let screen = Screen { repaint, startup };
+    thread::Builder::new().spawn(move || {
+        if let Err(err) = accept(listener, display, start, false, false, vec![], Some(screen)) {
+            eprintln!("Display listener stopped: {err}");
+        }
+    })?;
+    Ok(())
+}
+
+fn accept(
+    listener: UnixListener,
+    display: Shared,
+    start: Instant,
+    input: bool,
+    approval: bool,
+    managers: Vec<std::path::PathBuf>,
+    mut screen: Option<Screen>,
+) -> io::Result<()> {
     let (wake, changes) = std::sync::mpsc::sync_channel(1);
     let pending: Requests = Arc::new(Mutex::new(Some(HashMap::new())));
     let slots = Arc::new(());
@@ -208,7 +247,7 @@ pub fn listen(
         });
     }
     eprintln!("Ready");
-    let mut ids = 1..=u32::MAX;
+    let mut ids = (if screen.is_some() { 2 } else { 1 })..=u32::MAX;
     for connection in listener.incoming() {
         let stream = connection?;
         // The listener holds one reference and each admitted session holds one.
@@ -248,6 +287,8 @@ pub fn listen(
         };
         let wake = wake.clone();
         let display = display.clone();
+        let repaint = screen.as_ref().map(|s| s.repaint.clone());
+        let startup = screen.as_mut().and_then(|s| s.startup.pop_front());
         thread::Builder::new().spawn(move || {
             let (token, ready) = match admission {
                 Admission::Direct(slot) => (slot, None),
@@ -266,7 +307,7 @@ pub fn listen(
             let session = Session { id, display };
             let run = || -> io::Result<()> {
                 stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-                if !input {
+                if !input && repaint.is_none() {
                     return serve(&stream, &stream, session, start);
                 }
                 let writer = stream.try_clone()?;
@@ -284,7 +325,7 @@ pub fn listen(
                 let writer_slot = slot.clone();
                 thread::Builder::new().spawn(move || {
                     let _slot = writer_slot;
-                    if super::write_frames(&writer, frames, start, None).is_err() {
+                    if super::write_frames(&writer, frames, start, startup).is_err() {
                         let _ = writer.shutdown(std::net::Shutdown::Both);
                     }
                 })?;
@@ -295,12 +336,15 @@ pub fn listen(
                     start,
                     Some(super::InputPort {
                         outgoing,
-                        repaint: None,
-                        layout: Some(wake.clone()),
+                        repaint: repaint.clone(),
+                        layout: input.then(|| wake.clone()),
                     }),
                 )
             };
             let result = run();
+            if let Some(tx) = repaint {
+                let _ = tx.send((u16::MAX, 0, 0));
+            }
             drop(slot);
             let _ = wake.try_send(());
             if let Err(err) = result {

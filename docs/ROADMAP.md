@@ -1,12 +1,74 @@
 # First release and maintainer handoff
 
-## Architecture checklist
+## Developer onboarding
+
+- [x] Build the release workspace and [minimal C client](../examples/hello.c) with GNU Make.
+- [x] Run a temporary headless session and generate a separate PNG with `make demo`.
+- [x] Expose the offline suite as `make test`.
+- [x] Stage and remove a custom prefix, compiling hello.c via pkg-config.
+- [x] Publish a [quick start](QUICKSTART.md) in the tree and generate API docs with Doxygen.
+- [x] Add a read-only [Linux CI workflow](../.github/workflows/linux.yml).
+- [ ] Verify the first hosted Ubuntu run and time a clean checkout through `make demo`.
+- [x] Add [x12-info](../crates/client/src/bin/x12-info.rs) and a [contributor guide](../CONTRIBUTING.md).
+
+## 0.2.0 goal: standalone Linux display server
+
+Boot Linux, start the server without X11 or Wayland, then launch a client
+from a second console. Its window must appear on the monitor, accept input
+and disappear on disconnect. Software rasterization must work without a GPU.
+This release number is independent of the existing 0.2 wire draft.
+
+- [x] Build 0.1.0 release sources in an empty directory in the existing Debian
+  guest and run tools/check.sh offline.
+- [ ] Repeat on a fresh Linux installation with only documented dependencies.
+- [x] Share the graphical framebuffer, input and window policy with Unix clients
+  in the QEMU panel boot. [Focus tests](../tests/qemu_focus.ps1) check two
+  socket clients, scanout colors, input, resizing and WM replacement.
+  [Controls tests](../tests/qemu_controls.ps1) check click-through after close.
+- [x] Start an ordinary Linux process with --fbdev and connect separately
+  launched clients. [Scanout test](../tests/fbdev.py) verifies stacking and
+  disconnect on a Debian bochs-drm framebuffer.
+- [x] Opt into VT_PROCESS on an active Linux text console, suppress scanout
+  while switched away, repaint on return and restore text mode on SIGTERM.
+  Verified with tty1 and tty2 in the Debian guest using [fbdev.py](../tests/fbdev.py).
+- [x] Support one explicitly selected relative evdev mouse with VT ownership.
+  Verify click coordinates, release and no replay across VT switches with uinput.
+- [x] Support one explicitly selected evdev keyboard in the VT mouse test
+  profile. Merge keyboard and pointer records by monotonic timestamp.
+  Exercise exclusive delivery, focus, Shift, VT switching and exit via uinput.
+- [x] Run the server under a non-root UID with a controlling VT and device
+  permissions. Reject changed evdev nodes and revoked access on VT return.
+  See the [access fixture](../README.md#device-access-on-vt-return).
+- [x] Keep clients alive on active evdev device loss. Test explicit
+  [replacement](../README.md#replace-a-disconnected-input-device) of each
+  virtual device while the other keeps working.
+- [ ] Integrate seat authorization and live revocation. Verify console
+  isolation for multiple keyboards and removal while switched away.
+- [x] Add [optional DRM/KMS scanout](../README.md#optional-drmkms-output-linux-x86-64)
+  for one active connector. [Test](../tests/kms.py) mode selection, scanout
+  pixels, VT release, reacquisition and restoration in a bochs-drm VM.
+- [x] Match standalone display geometry to the selected KMS or fbdev mode.
+  Query dimensions through GetDisplay, Rust, C and x12-info. Keep the
+  bundled demo and default headless geometry stable.
+- [ ] Support live mode changes, connector hotplug and multiple outputs.
+- [ ] Discover authorized devices automatically and verify physical hotplug.
+- [x] Submit synchronized KMS flips and wait for the completion event.
+- [x] Track per-row damage on standalone Present, resize, destroy and disconnect.
+  Compare clipped and overlapping windows with full composition. Verify
+  single-pixel changes across both KMS buffers in [kms.py](../tests/kms.py).
+- [ ] Extend incremental composition to window movement and decorated scenes.
+  Measure missed refreshes and CPU cost at native resolutions.
+- [ ] Compare shared-memory and streamed rendering pixel for pixel.
+- [ ] Exercise simultaneous local and SSH clients on a visible display.
+- [ ] Repeat the two-console test on physical hardware.
+
+## Architecture checklist (0.1.0)
 
 See the [architecture audit](ARCHITECTURE_AUDIT.md) for the starting point.
 A checked subtask only covers the named behavior.
 
 The first release targets independent handoff. Checkmarks describe tested
-behavior in the prototype. The GUI demo and socket listener remain separate.
+behavior in the prototype. The 0.1.0 GUI demo and socket listener were separate.
 The [source preview](../RELEASE.md) is prepared for handoff. External
 publication and verification on a second Linux installation remain pending.
 
@@ -92,6 +154,27 @@ uses `wm none` to disable both built-in and external window management.
   original VM, chat history or any paid development tools.
 - [x] Identify the exact tested revision, supported platforms and unstable APIs.
   Document how to report issues and how to run the tests offline.
+
+## Display quality and latency
+
+- [x] Double-buffer KMS scanout. Verify alternating framebuffer IDs,
+  cursor-only repairs and VT restoration in a bochs-drm guest.
+- [ ] Measure missed refreshes and
+  input-to-presentation latency at 60, 144, 240 and 300 Hz on capable hardware.
+- [ ] Expose output refresh ranges and test variable refresh rate (VRR)
+  with fixed-refresh fallback and mixed-refresh monitors.
+- [ ] Separate logical coordinates from buffer pixels for fractional DPI
+  scaling. Test adjacent outputs at 100%, 125% and 150%.
+- [ ] Define color primaries, transfer functions and luminance units per
+  surface. Specify an SDR default for legacy RGB clients. Add reference
+  color conversions and tests for wide-gamut content and output profiles.
+- [ ] Negotiate higher precision buffers and validate a 10-bit KMS path
+  with gradients, clipping checks and an 8-bit fallback.
+- [ ] Add HDR10 output on supported connectors. Test PQ, BT.2020, metadata
+  and mixed SDR/HDR composition. Tone-map HDR to SDR for older displays,
+  screenshots and remote sessions. Restore prior color state on VT release.
+- [ ] Compare direct scanout and shared GPU buffers against the software
+  path. Keep pixel transport available for remote clients.
 
 ## Longer-term goals
 

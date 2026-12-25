@@ -102,6 +102,20 @@ operation!(present, x12_present, 8, window, image);
 operation!(destroy_window, x12_destroy_window, 9, id);
 
 #[no_mangle]
+pub unsafe extern "C" fn x12_get_display(c: *mut Client, out: *mut [u32; 4]) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).display_info() {
+        Ok(info) => {
+            out.write(info);
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn x12_read_pixel(
     c: *mut Client,
     id: u32,

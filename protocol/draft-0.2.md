@@ -32,7 +32,7 @@ A successful reply contains eight u32 words in order.
 | 0 | Namespace | Nonzero session ID |
 | 1, 2 | Selected major, minor | 0, 2 |
 | 3 | Frame ceiling including header | 65536 |
-| 4 | Maximum image side | 1024 |
+| 4 | Maximum image side | max(1024, display width, display height) |
 | 5 | Maximum live images | 1 |
 | 6 | Maximum event payload in bytes | 256 with bit 4, otherwise 12 |
 | 7 | Enabled features | Negotiated mask |

@@ -59,9 +59,9 @@ static void open_picker(X12 *client, unsigned panel) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 2 || (strcmp(argv[1],"2") && strcmp(argv[1],"3"))) return 1;
+    if ((argc != 2 && argc != 3) || (strcmp(argv[1],"2") && strcmp(argv[1],"3"))) return 1;
     unsigned panel = argv[1][0] - '0';
-    X12 *client = x12_stdio();
+    X12 *client = argc == 3 ? x12_connect(argv[2]) : x12_stdio();
     if (!client) return 1;
     if (panel == 2) paint(client, 1, 1, 0);
     paint(client, panel, 1, 0);

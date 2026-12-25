@@ -1,0 +1,8 @@
+libdir=${prefix}/lib
+includedir=${prefix}/include
+
+Name: X12
+Description: X12 static display client
+Version: 0.1.0
+Libs: -L${libdir} -lx12 -lpthread -ldl -lm
+Cflags: -I${includedir}

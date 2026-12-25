@@ -1,3 +1,10 @@
+/** @file x12.h
+ * @brief X12 client API for Linux.
+ *
+ * Use one thread per handle. Zero means success for request functions.
+ * Positive protocol errors are recoverable. Close a failed transport.
+ * Queue up to X12_BATCH_LIMIT commands, flush, then drain every reply.
+ */
 #ifndef X12_H
 #define X12_H
 #include <stdint.h>
@@ -9,21 +16,30 @@ extern "C" {
 /* Draft 0.1. Use each connection from one thread at a time.
  * Constructors return NULL on failure. Close the handle once. */
 typedef struct X12 X12;
+/** Write width, height, maximum windows and readback pixel limit on success. */
+int x12_get_display(X12 *client, uint32_t out[4]);
 typedef struct { uint32_t type, window, a, b; } X12Event;
 enum { X12_CLICK = 1, X12_KEY = 2, X12_RESIZE = 3, X12_DRAG = 4, X12_CLOSE = 5 };
 enum { X12_OK=0, X12_FAILED=-1, X12_UNSUPPORTED=1, X12_INVALID=2,
        X12_LIMIT=3, X12_UNKNOWN=4 };
+/** Open a draft 0.1 Unix socket connection. Return NULL on failure. */
 X12 *x12_connect(const char *unix_path);
 /* Draft 0.2 opt-in. enabled is written only on success. */
 enum { X12_CAP_BITMAP=1, X12_CAP_INPUT=2, X12_CAP_EVENT_EXTENSIONS=4, X12_CAP_RGB_RECT=8 };
+/** Negotiate draft 0.2. Required features must be available. Write enabled bits on success. */
 X12 *x12_connect_v02(const char *unix_path, uint32_t required, uint32_t optional, uint32_t *enabled);
+/** Create a draft 0.2 window at signed logical coordinates. */
 int x12_create_window_at(X12 *, uint32_t id, int32_t x, int32_t y, uint32_t width, uint32_t height);
+/** Set a draft 0.2 window event mask without decoration hints. */
 int x12_subscribe(X12 *, uint32_t window, uint32_t mask);
+/** Use dedicated stdin and stdout pipes for the binary protocol. */
 X12 *x12_stdio(void);
+/** Release the connection and its resources. Do not use the handle again. */
 void x12_close(X12 *client);
 
 /* Negative status means connection failure or invalid arguments.
  * Positive server errors are recoverable. */
+/** Wait for preceding requests to be processed. This does not wait for scanout. */
 int x12_sync(X12 *);
 /* Queue up to 64 commands, flush once, then drain one status per command.
  * X12_BUSY indicates an invalid batch phase. A positive reply consumes
@@ -31,36 +47,56 @@ int x12_sync(X12 *);
 enum { X12_BUSY=-2, X12_AGAIN=-3, X12_BATCH_LIMIT=64 };
 /* Borrowed Unix descriptor for polling only. Never close it or change flags.
  * Retry the same try_* call after X12_AGAIN. */
+/** Borrow the Unix descriptor for polling. Do not change flags or close it. */
 int x12_poll_fd(X12 *);
+/** Advance queued writes. Retry after writable readiness on X12_AGAIN. */
 int x12_try_flush_batch(X12 *);
+/** Collect the next ordered batch status or return X12_AGAIN. */
 int x12_try_next_reply(X12 *);
+/** Read an event without waiting or return X12_AGAIN. */
 int x12_try_next_event(X12 *, X12Event *);
 /* On success, add *replies to the number of statuses to collect. */
+/** Queue packed RGB triples and report the number of replies to drain. */
 int x12_queue_rgb(X12 *, uint32_t image, uint32_t x, uint32_t y,
                   uint32_t width, uint32_t height, const uint8_t *pixels,
                   size_t length, size_t *replies);
+/** Queue a rectangle fill using 0xRRGGBB. */
 int x12_queue_fill(X12 *, uint32_t image, uint32_t x, uint32_t y,
                    uint32_t width, uint32_t height, uint32_t rgb);
+/** Queue a copy of the image into the window. */
 int x12_queue_present(X12 *, uint32_t window, uint32_t image);
+/** Queue an ordering barrier. */
 int x12_queue_sync(X12 *);
+/** Send queued requests before collecting their replies. */
 int x12_flush_batch(X12 *);
+/** Wait for one reply in submission order. */
 int x12_next_reply(X12 *);
 enum { X12_MASK_CLICK=1, X12_MASK_KEY=2, X12_MASK_RESIZE=4, X12_MASK_KEYBOARD=8, X12_MASK_DRAG=16, X12_MASK_CONTROLS=32 };
+/** Set a legacy input mask and title height in rows. */
 int x12_select_input(X12 *, uint32_t window, uint32_t mask, uint32_t title_rows);
+/** Create a draft 0.1 window at unsigned logical coordinates. */
 int x12_create_window(X12 *, uint32_t id, uint32_t x, uint32_t y,
                       uint32_t width, uint32_t height);
+/** Allocate an offscreen image in this connection. */
 int x12_create_image(X12 *, uint32_t id, uint32_t width, uint32_t height);
+/** Fill an image rectangle with a 0xRRGGBB color. */
 int x12_fill(X12 *, uint32_t image, uint32_t x, uint32_t y,
              uint32_t width, uint32_t height, uint32_t rgb);
 /* pixels must point to length readable bytes, tightly packed RGB triples.
  * The call is synchronous. Earlier strips survive a later transfer error. */
+/** Upload tightly packed RGB triples synchronously. Earlier strips survive a later failure. */
 int x12_upload_rgb(X12 *, uint32_t image, uint32_t x, uint32_t y,
                    uint32_t width, uint32_t height, const uint8_t *pixels, size_t length);
+/** Copy an image into a window. The source can then be reused. */
 int x12_present(X12 *, uint32_t window, uint32_t image);
+/** Release an offscreen image. */
 int x12_destroy_image(X12 *, uint32_t id);
+/** Remove the window and its presented contents. */
 int x12_destroy_window(X12 *, uint32_t id);
+/** Read one image pixel into rgb as 0xRRGGBB. */
 int x12_read_pixel(X12 *, uint32_t image, uint32_t x, uint32_t y, uint32_t *rgb);
 /* Blocking. Click a/b = local x/y. Key a/b = code/state. Resize a/b = width/height. */
+/** Wait for a subscribed event. Click fields are local x/y and resize fields are width/height. */
 int x12_next_event(X12 *, X12Event *event);
 #ifdef __cplusplus
 }

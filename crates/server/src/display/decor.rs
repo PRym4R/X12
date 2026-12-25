@@ -48,12 +48,13 @@ impl Renderer {
             .chunks_exact(2)
             .map(|r| (r[0], r[1]))
             .collect::<Vec<_>>();
-        if slots.iter().any(|&(x, y)| !super::fits(x, y, 48, 30)) {
+        let size = shared.lock().unwrap().size;
+        if slots.iter().any(|&(x, y)| !size.fits(x, y, 48, 30)) {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let [w, h, grip, title_flags, body_flags]: [u32; 5] = data[1050..].try_into().unwrap();
-        if !super::fits(0, 0, w, h)
-            || grip > super::HEIGHT
+        if !size.fits(0, 0, w, h)
+            || grip > size.height
             || !matches!(title_flags, 0..=3 | 5 | 7)
             || body_flags > 3
         {

@@ -1,5 +1,6 @@
 use super::Image;
 mod controls;
+mod damage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod decor;
 pub(crate) mod wm;
@@ -29,6 +30,8 @@ struct Window {
 
 #[derive(Default)]
 pub struct Display {
+    pub(crate) damage: Option<damage::Damage>,
+    pub(crate) size: Size,
     #[cfg(unix)]
     pub(crate) controller: crate::manager::Controller,
     pub(crate) decorated: bool,
@@ -39,8 +42,33 @@ pub struct Display {
     pub(crate) wm: wm::Policy,
 }
 
-pub(crate) fn fits(x: u32, y: u32, w: u32, h: u32) -> bool {
-    x < WIDTH && y < HEIGHT && w > 0 && h > 0 && w <= WIDTH - x && h <= HEIGHT - y
+#[derive(Clone, Copy)]
+pub(crate) struct Size {
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self {
+            width: WIDTH,
+            height: HEIGHT,
+        }
+    }
+}
+
+impl Size {
+    pub fn fits(self, x: u32, y: u32, w: u32, h: u32) -> bool {
+        x < self.width
+            && y < self.height
+            && w > 0
+            && h > 0
+            && w <= self.width - x
+            && h <= self.height - y
+    }
+    pub fn image_limit(self) -> u32 {
+        super::LIMIT.max(self.width).max(self.height)
+    }
 }
 
 impl Window {
@@ -68,7 +96,10 @@ impl Display {
     #[cfg(unix)]
     fn tiled(&self) -> impl Iterator<Item = &Window> {
         self.stack.iter().filter(|w| {
-            w.frame.is_some() && !w.chrome.hidden && w.mask & 4 != 0 && w.chrome.restore.is_none()
+            w.frame.is_some()
+                && !w.chrome.hidden
+                && w.mask & 4 != 0
+                && w.chrome.restore.is_none()
                 && (w.pending.is_none() || w.layout_wait.is_some())
         })
     }
@@ -82,10 +113,9 @@ impl Display {
     pub(crate) fn apply_layout(&mut self, ids: &[u64], rects: &[[u32; 4]]) -> bool {
         if self.layout_targets().as_deref() != Some(ids)
             || ids.len() != rects.len()
-            || self
-                .tiled()
-                .zip(rects)
-                .any(|(w, &[x, y, width, height])| height < w.title || !fits(x, y, width, height))
+            || self.tiled().zip(rects).any(|(w, &[x, y, width, height])| {
+                height < w.title || !self.size.fits(x, y, width, height)
+            })
         {
             return false;
         }
@@ -115,7 +145,7 @@ impl Display {
         h: u32,
     ) -> Result<(), u32> {
         if id == 0
-            || !fits(x, y, w, h)
+            || !self.size.fits(x, y, w, h)
             || self
                 .stack
                 .iter()
@@ -139,9 +169,9 @@ impl Display {
     ) -> Result<(), u32> {
         // Widen before adding untrusted dimensions. Accepted origins are
         // consequently bounded by the display and one window extent.
-        if !fits(0, 0, w, h)
-            || x >= WIDTH as i32
-            || y >= HEIGHT as i32
+        if !self.size.fits(0, 0, w, h)
+            || x >= self.size.width as i32
+            || y >= self.size.height as i32
             || i64::from(x) + i64::from(w) <= 0
             || i64::from(y) + i64::from(h) <= 0
         {
@@ -175,7 +205,14 @@ impl Display {
         image: Option<&Image>,
     ) -> Result<Vec<u32>, u32> {
         match (op, args) {
-            (6, []) => return Ok(vec![WIDTH, HEIGHT, WINDOWS as u32, TILE]),
+            (6, []) => {
+                return Ok(vec![
+                    self.size.width,
+                    self.size.height,
+                    WINDOWS as u32,
+                    TILE,
+                ])
+            }
             (7, &[id, x, y, w, h]) => {
                 self.check_create(owner, id, x, y, w, h)?;
                 self.insert_window(owner, id, x as i32, y as i32, w, h)?;
@@ -187,11 +224,21 @@ impl Display {
                     .find(|win| win.owner == owner && win.id == id)
                     .ok_or(4u32)?;
                 let im = image.filter(|i| i.id == source).ok_or(4u32)?;
+                let resize = win.pending == Some((im.w, im.h));
+                if resize {
+                    if let Some(d) = &mut self.damage {
+                        d.expose(win);
+                    }
+                }
                 if win.pending == Some((im.w, im.h)) {
                     win.w = im.w;
                     win.h = im.h;
-                    win.x = win.x.clamp(1 - im.w as i32, (WIDTH - im.w) as i32);
-                    win.y = win.y.clamp(1 - im.h as i32, (HEIGHT - im.h) as i32);
+                    win.x = win
+                        .x
+                        .clamp(1 - im.w as i32, (self.size.width - im.w) as i32);
+                    win.y = win
+                        .y
+                        .clamp(1 - im.h as i32, (self.size.height - im.h) as i32);
                     win.pending = None;
                     win.layout_wait = None;
                     if let Some((x, y)) = win.layout_origin.take() {
@@ -205,6 +252,9 @@ impl Display {
                 if win.chrome.hidden {
                     win.chrome.sprite = None;
                 }
+                if let Some(d) = &mut self.damage {
+                    d.present(win, im, resize);
+                }
                 win.frame = Some(std::sync::Arc::new(im.pixels.clone()));
             }
             (9, &[id]) => {
@@ -214,10 +264,13 @@ impl Display {
                     .position(|win| win.owner == owner && win.id == id)
                     .ok_or(4u32)?;
                 self.wm.forget(owner, Some(id));
-                self.stack.remove(index);
+                let removed = self.stack.remove(index);
+                if let Some(d) = &mut self.damage {
+                    d.expose(&removed);
+                }
             }
             (10, &[x, y, w, h]) => {
-                if !fits(x, y, w, h) {
+                if !self.size.fits(x, y, w, h) {
                     return Err(2);
                 }
                 if w * h > TILE {
@@ -254,6 +307,9 @@ impl Display {
                 if mask & 32 == 0 {
                     win.chrome.hidden = false;
                 }
+                if let Some(d) = &mut self.damage {
+                    d.full = true;
+                }
                 win.mask = mask;
                 win.title = title;
                 if mask == 0 {
@@ -279,6 +335,11 @@ impl Display {
     }
     pub fn disconnect(&mut self, owner: u32) {
         self.wm.forget(owner, None);
+        if let Some(d) = &mut self.damage {
+            for w in self.stack.iter().filter(|w| w.owner == owner) {
+                d.expose(w);
+            }
+        }
         self.stack.retain(|win| win.owner != owner);
     }
 

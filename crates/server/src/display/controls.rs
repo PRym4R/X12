@@ -1,4 +1,6 @@
-use super::{Display, Window, HEIGHT, WIDTH};
+use super::{Display, Window};
+#[cfg(test)]
+use super::{HEIGHT, WIDTH};
 type Rect = (i32, i32, u32, u32);
 pub(super) enum Transition {
     Maximize(Rect),
@@ -88,7 +90,12 @@ impl Display {
     fn slots(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         // Headless XWM1-5 compatibility.
         self.slots.iter().copied().chain(
-            (0..if self.decorated { 0 } else { WIDTH / TILE }).map(|n| (n * TILE, HEIGHT - BAR)),
+            (0..if self.decorated {
+                0
+            } else {
+                self.size.width / TILE
+            })
+                .map(move |n| (n * TILE, self.size.height - BAR)),
         )
     }
     pub(super) fn paint_shelf(&self, p: &mut [u32]) {
@@ -101,14 +108,14 @@ impl Display {
         {
             let Some(src) = w.sprite() else { continue };
             for y in 0..BAR {
-                let dst = ((top + y) * WIDTH + left) as usize;
+                let dst = ((top + y) * self.size.width + left) as usize;
                 p[dst..dst + TILE as usize]
                     .copy_from_slice(&src[(y * TILE) as usize..((y + 1) * TILE) as usize]);
             }
         }
     }
     pub fn shelf_press(&mut self, x: u32, y: u32) -> bool {
-        if x >= WIDTH || y >= HEIGHT {
+        if x >= self.size.width || y >= self.size.height {
             return false;
         }
         let slot = self
@@ -194,7 +201,11 @@ impl Display {
                 if w.pending.is_none() {
                     let (width, height, action) = match w.chrome.restore {
                         Some(rect) => (rect.2, rect.3, Transition::Restore(rect)),
-                        None => (WIDTH, HEIGHT, Transition::Maximize((w.x, w.y, w.w, w.h))),
+                        None => (
+                            self.size.width,
+                            self.size.height,
+                            Transition::Maximize((w.x, w.y, w.w, w.h)),
+                        ),
                     };
                     if self.wm.emit((owner, id), 3, width, height) {
                         w.propose(width, height);

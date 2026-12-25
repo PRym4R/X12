@@ -17,17 +17,17 @@ def receive(sock, count):
 
 
 class Client:
-    def __init__(self, stack, path, *, v02=False):
+    def __init__(self, stack, path, *, v02=False, max_side=1024):
         self.sock = stack.enter_context(socket.socket(socket.AF_UNIX))
         self.sock.settimeout(4)
         self.sock.connect(str(path))
         self.seq = 0
         if v02:
             self.namespace, *limits = self.call(0, 0, 2, 2, 5)
-            assert limits == [0, 2, 65536, 1024, 1, 256, 7]
+            assert limits == [0, 2, 65536, max_side, 1, 256, 7]
             return
         self.namespace, *limits = self.call(0)
-        assert limits == [65536, 1024, 1]
+        assert limits == [65536, max_side, 1]
 
     def call(self, op, *args, error=None):
         self.seq += 1

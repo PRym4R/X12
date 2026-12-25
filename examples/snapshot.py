@@ -1,5 +1,6 @@
 """Render a pixel landscape through Draft 0.1 and save the virtual display."""
 import math
+import os
 import sys
 import struct
 import subprocess
@@ -86,7 +87,8 @@ if len(sys.argv) == 3 and sys.argv[1] == "--scene":
 for y in range(0, 400, 25):
     send(10, 0, y, 640, 25)
 
-data = subprocess.check_output(["target/debug/x12-server"], input=b"".join(requests))
+server = os.environ.get("X12_SERVER", "target/debug/x12-server")
+data = subprocess.check_output([server], input=b"".join(requests))
 rows = bytearray()
 offset = 0
 for seq in range(1, len(requests)+1):

@@ -1,0 +1,58 @@
+#[cfg(unix)]
+fn main() -> Result<(), String> {
+    use std::{env, os::unix::net::UnixStream, time::Duration};
+
+    let mut args = env::args_os().skip(1);
+    let usage = "Usage: x12-info PATH_TO_DISPLAY_SOCKET";
+    let path = args.next().ok_or(usage)?;
+    if args.next().is_some() {
+        return Err(usage.into());
+    }
+    let stream =
+        UnixStream::connect(&path).map_err(|e| format!("Cannot connect to {path:?}: {e}"))?;
+    let timeout = Some(Duration::from_secs(10));
+    stream
+        .set_read_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    stream
+        .set_write_timeout(timeout)
+        .map_err(|e| e.to_string())?;
+    let features = [
+        (1, "Bitmap"),
+        (2, "Input subscriptions"),
+        (x12_wire::CAP_EVENT_EXTENSIONS, "Event extensions"),
+        (x12_wire::CAP_RGB_RECT, "RGB rectangles"),
+    ];
+    let optional = features.iter().fold(0, |bits, (bit, _)| bits | bit);
+    let mut client = x12::Client::open_unix(stream, Some((0, optional)))
+        .map_err(|code| format!("Draft 0.2 setup failed ({code})"))?;
+    let s = client.setup().ok_or("Missing negotiated profile")?;
+    let [w, h, windows, pixels] = client
+        .display_info()
+        .map_err(|code| format!("GetDisplay failed ({code})"))?;
+    client
+        .sync()
+        .map_err(|code| format!("Sync failed ({code})"))?;
+    println!("Protocol: {}.{}", s.version.0, s.version.1);
+    println!("Session: {}", s.namespace);
+    println!("Display: {w}x{h}");
+    println!("Maximum windows: {windows}");
+    println!("Maximum readback: {pixels} pixels");
+    println!("Maximum frame: {} bytes", s.frame_bytes);
+    println!("Maximum image side: {} pixels", s.image_side);
+    println!("Images per session: {}", s.image_count);
+    println!("Maximum event payload: {} bytes", s.event_bytes);
+    for (bit, name) in features {
+        println!(
+            "{name}: {}",
+            if s.features & bit != 0 { "yes" } else { "no" }
+        );
+    }
+    println!("Sync: OK");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn main() -> Result<(), &'static str> {
+    Err("x12-info requires Unix sockets")
+}
