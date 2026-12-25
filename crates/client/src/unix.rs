@@ -1,0 +1,169 @@
+use super::{Client, Event};
+use std::os::{
+    fd::{AsRawFd, RawFd},
+    unix::net::UnixStream,
+};
+
+impl Client {
+    /// Supply a blocking stream with no other users of its file description.
+    /// Connection setup is synchronous. None selects the legacy profile.
+    pub fn open_unix(socket: UnixStream, offer: Option<(u32, u32)>) -> Result<Self, i32> {
+        let r = socket.try_clone().map_err(|_| -1)?;
+        let w = socket.try_clone().map_err(|_| -1)?;
+        let mut c = Self::connect(r, w, offer)?;
+        c.socket = Some(socket);
+        Ok(c)
+    }
+    pub fn poll_fd(&self) -> Option<RawFd> {
+        self.socket.as_ref().map(AsRawFd::as_raw_fd)
+    }
+    fn attempt<T>(&mut self, op: fn(&mut Self) -> Result<T, i32>) -> Result<T, i32> {
+        if self.failed {
+            return Err(-1);
+        }
+        self.socket
+            .as_ref()
+            .ok_or(-1)?
+            .set_nonblocking(true)
+            .map_err(|_| -1)?;
+        let result = op(self);
+        if self
+            .socket
+            .as_ref()
+            .unwrap()
+            .set_nonblocking(false)
+            .is_err()
+        {
+            self.failed = true;
+            return Err(-1);
+        }
+        result
+    }
+    pub fn try_flush_batch(&mut self) -> Result<(), i32> {
+        self.attempt(Self::flush_batch)
+    }
+    pub fn try_next_reply(&mut self) -> Result<(), i32> {
+        self.attempt(Self::next_reply)
+    }
+    pub fn try_next_event(&mut self) -> Result<Event, i32> {
+        self.attempt(Self::next_event)
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_poll_fd(c: *mut Client) -> i32 {
+    c.as_ref().and_then(Client::poll_fd).unwrap_or(-1)
+}
+#[no_mangle]
+pub unsafe extern "C" fn x12_try_next_event(c: *mut Client, out: *mut Event) -> i32 {
+    if out.is_null() {
+        return -1;
+    }
+    match c.as_mut().ok_or(-1).and_then(Client::try_next_event) {
+        Ok(e) => {
+            out.write(e);
+            0
+        }
+        Err(code) => code,
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Frame;
+    use std::io::{Read, Write};
+
+    fn packet(kind: u8, op: u16, seq: u64, words: &[u32]) -> Vec<u8> {
+        let mut buf = vec![];
+        Frame {
+            kind,
+            major: if kind == 3 { 1 } else { 0 },
+            minor: op,
+            seq,
+            time: 0,
+            data: words.iter().flat_map(|v| v.to_be_bytes()).collect(),
+        }
+        .write(&mut buf)
+        .unwrap();
+        buf
+    }
+
+    #[test]
+    fn fragmented_event_and_error_resume() {
+        let (s, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&packet(1, 0, 1, &[1, 65536, 1024, 1]))
+            .unwrap();
+        let mut c = Client::open_unix(s, None).unwrap();
+        c.queue_sync().unwrap();
+        c.try_flush_batch().unwrap();
+        for b in packet(3, 1, 1, &[7, 8, 9]) {
+            peer.write_all(&[b]).unwrap();
+            assert_eq!(c.try_next_reply(), Err(-3));
+        }
+        assert_eq!(c.try_next_event().unwrap().window, 7);
+        let err = packet(2, 1, 2, &[2]);
+        for b in &err[..31] {
+            peer.write_all(&[*b]).unwrap();
+            assert_eq!(c.try_next_reply(), Err(-3));
+        }
+        peer.write_all(&err[31..]).unwrap();
+        assert_eq!(c.try_next_reply(), Err(2));
+        assert_eq!(c.try_next_event(), Err(-3));
+        peer.write_all(&packet(3, 1, 2, &[1, 2, 3])[..16]).unwrap();
+        assert_eq!(c.try_next_event(), Err(-3));
+        drop(peer);
+        assert_eq!(c.try_next_event(), Err(-1));
+    }
+
+    #[test]
+    fn large_batch_resumes_without_duplicating_bytes() {
+        let (s, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&packet(1, 0, 1, &[1, 0, 2, 65536, 1024, 1, 12, 8]))
+            .unwrap();
+        let mut c = Client::open_unix(s, Some((8, 0))).unwrap();
+        Frame::read(&mut peer).unwrap().unwrap();
+        peer.write_all(&packet(1, 2, 2, &[])).unwrap();
+        c.create_image(1, 1024, 1024).unwrap();
+        Frame::read(&mut peer).unwrap().unwrap();
+        let rgb = vec![23u8; 3 * 1024 * 1024];
+        assert_eq!(c.queue_rgb(1, 0, 0, 1024, 1024, &rgb), Ok(49));
+        assert_eq!(c.queue_rgb(1, 0, 0, 1024, 1024, &rgb), Err(3));
+        c.queue_sync().unwrap();
+        assert_eq!(c.try_flush_batch(), Err(-3));
+        assert_eq!(c.queue_sync(), Err(-2));
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = Vec::new();
+        for _ in 0..512 {
+            let mut part = [0; 32768];
+            let n = peer.read(&mut part).unwrap();
+            buf.extend_from_slice(&part[..n]);
+            match c.try_flush_batch() {
+                Ok(()) => break,
+                Err(-3) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(c.try_flush_batch(), Err(-2));
+        assert_eq!(
+            peer.read_to_end(&mut buf).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let mut bytes = buf.as_slice();
+        let mut y = 0;
+        for seq in 3..52 {
+            let frame = Frame::read(&mut bytes).unwrap().unwrap();
+            assert_eq!((frame.seq, frame.minor), (seq, 13));
+            let h = 21u32.min(1024 - y);
+            let prefix: Vec<_> = [1, 0, y, 1024, h]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect();
+            assert_eq!(&frame.data[..20], prefix.as_slice());
+            assert_eq!(&frame.data[20..], &rgb[..h as usize * 3072]);
+            y += h;
+        }
+        assert_eq!(y, 1024);
+        assert_eq!(Frame::read(&mut bytes).unwrap().unwrap().minor, 1);
+        assert!(bytes.is_empty());
+    }
+}

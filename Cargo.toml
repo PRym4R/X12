@@ -1,0 +1,5 @@
+[workspace]
+members = ["crates/wire", "crates/server", "crates/client","crates/editor"]
+resolver = "2"
+
+

@@ -1,0 +1,312 @@
+use super::{serve, Session, Shared};
+use std::{
+    collections::HashMap,
+    fs::DirBuilder,
+    io,
+    os::unix::{fs::DirBuilderExt, net::UnixListener},
+    path::Path,
+    sync::{mpsc, Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_CLIENTS: usize = 8;
+const OUTBOUND_FRAMES: usize = 64;
+const APPROVAL_WAIT: Duration = Duration::from_secs(15);
+
+// Linux x86-64 socket ABI. Keep platform constants out of the wire protocol.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn peer(stream: &std::os::unix::net::UnixStream) -> io::Result<(i32, u32, u32)> {
+    use std::os::fd::AsRawFd;
+    #[repr(C)]
+    struct Credentials {
+        pid: i32,
+        uid: u32,
+        gid: u32,
+    }
+    unsafe extern "C" {
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            name: i32,
+            value: *mut Credentials,
+            len: *mut u32,
+        ) -> i32;
+    }
+    let mut c = Credentials {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let size = std::mem::size_of::<Credentials>() as u32;
+    let mut len = size;
+    // SAFETY: SOL_SOCKET / SO_PEERCRED writes at most len bytes to the
+    // live repr(C) ucred buffer. The borrowed socket stays open here.
+    if unsafe { getsockopt(stream.as_raw_fd(), 1, 17, &mut c, &mut len) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if len != size || c.pid <= 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((c.pid, c.uid, c.gid))
+}
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn peer(_: &std::os::unix::net::UnixStream) -> io::Result<(i32, u32, u32)> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+struct Pending {
+    deadline: Instant,
+    grant: mpsc::SyncSender<Arc<()>>,
+    registered: mpsc::Receiver<()>,
+}
+type Requests = Arc<Mutex<Option<HashMap<u32, Pending>>>>;
+enum Admission {
+    Direct(Arc<()>),
+    Await(
+        mpsc::Receiver<Arc<()>>,
+        Instant,
+        Requests,
+        mpsc::SyncSender<()>,
+    ),
+}
+
+pub fn listen(
+    dir: &Path,
+    display: Shared,
+    start: Instant,
+    input: bool,
+    approval: bool,
+    managers: Vec<std::path::PathBuf>,
+) -> io::Result<()> {
+    // Refuse existing directories and never unlink someone else's socket.
+    DirBuilder::new().mode(0o700).create(dir)?;
+    let listener = UnixListener::bind(dir.join("display.sock"))?;
+    let (wake, changes) = std::sync::mpsc::sync_channel(1);
+    let pending: Requests = Arc::new(Mutex::new(Some(HashMap::new())));
+    let slots = Arc::new(());
+    if input {
+        let requests = pending.clone();
+        let capacity = if approval { Some(slots.clone()) } else { None };
+        let signal = wake.clone();
+        let weak = Arc::downgrade(&display);
+        let policy = display.lock().unwrap().controller.clone();
+        thread::spawn(move || loop {
+            let Some(state) = weak.upgrade() else { break };
+            let now = Instant::now();
+            state.lock().unwrap().expire_layout_wait(now);
+            policy.arrange(&state, true);
+            let deadline = state.lock().unwrap().layout_deadline();
+            drop(state);
+            if let Some(end) = deadline {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
+                    changes.recv_timeout(end.saturating_duration_since(Instant::now()))
+                {
+                    break;
+                }
+            } else if changes.recv().is_err() {
+                break;
+            }
+        });
+        let controller = display.lock().unwrap().controller.clone();
+        let weak = Arc::downgrade(&display);
+        thread::spawn(move || {
+            use std::io::BufRead;
+
+            for line in io::stdin().lock().lines().map_while(Result::ok) {
+                let Some(state) = weak.upgrade() else { break };
+                match line.split_whitespace().collect::<Vec<_>>().as_slice() {
+                    [decision, raw] if approval && matches!(*decision, "allow" | "deny") => {
+                        let request = raw
+                            .parse::<u32>()
+                            .ok()
+                            .and_then(|id| requests.lock().unwrap().as_mut()?.remove(&id));
+                        let Some(request) = request.filter(|r| Instant::now() < r.deadline) else {
+                            eprintln!("Unknown request");
+                            continue;
+                        };
+                        let slots = capacity.as_ref().unwrap();
+                        if *decision == "deny" {
+                            eprintln!("Denied");
+                        } else if Arc::strong_count(slots) >= MAX_CLIENTS + 2 {
+                            // Listener and operator each own one reference.
+                            eprintln!("Display full");
+                        } else if request.grant.try_send(slots.clone()).is_ok()
+                            && request.registered.recv().is_ok()
+                        {
+                            eprintln!("Approved");
+                        } else {
+                            eprintln!("Unknown request");
+                        }
+                        continue;
+                    }
+                    ["kick", raw] => {
+                        let closed = raw
+                            .parse::<u32>()
+                            .ok()
+                            .is_some_and(|id| state.lock().unwrap().wm.shutdown(id));
+                        eprintln!(
+                            "{}",
+                            if closed {
+                                "Disconnect requested"
+                            } else {
+                                "Unknown session"
+                            }
+                        );
+                        continue;
+                    }
+                    ["wm", "none"] => controller.detach(&state),
+                    ["wm", n] => {
+                        let path = match n.parse::<usize>() {
+                            Ok(0) => None,
+                            Ok(i) if i <= managers.len() => Some(managers[i - 1].as_path()),
+                            _ => {
+                                eprintln!("WM unavailable");
+                                continue;
+                            }
+                        };
+                        if controller.switch(path, &state).is_err() {
+                            eprintln!("WM unavailable");
+                            continue;
+                        }
+                    }
+                    ["arrange"] => {
+                        if !controller.arrange(&state, false) {
+                            eprintln!("Layout unavailable");
+                            continue;
+                        }
+                    }
+                    ["status"] => {
+                        eprintln!(
+                            "WM {}",
+                            if controller.external() {
+                                "external"
+                            } else if state.lock().unwrap().wm.unmanaged {
+                                "none"
+                            } else {
+                                "builtin"
+                            }
+                        );
+                        continue;
+                    }
+                    ["press", x, y] => {
+                        if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                            controller.press(&state, x, y);
+                        }
+                    }
+                    ["release"] => state.lock().unwrap().release(),
+                    ["grow"] => state.lock().unwrap().resize_focus(32, 20),
+                    ["shrink"] => state.lock().unwrap().resize_focus(-32, -20),
+                    ["space"] => state.lock().unwrap().key(57),
+                    _ => continue,
+                }
+                let _ = signal.try_send(());
+                drop(state);
+                eprintln!("Input processed");
+            }
+            requests.lock().unwrap().take();
+        });
+    }
+    eprintln!("Ready");
+    let mut ids = 1..=u32::MAX;
+    for connection in listener.incoming() {
+        let stream = connection?;
+        // The listener holds one reference and each admitted session holds one.
+        if !approval && Arc::strong_count(&slots) > MAX_CLIENTS {
+            continue;
+        }
+        let Some(id) = ids.next() else {
+            return Err(io::Error::other("namespace exhaustion"));
+        };
+        let admission = if approval {
+            let Ok((pid, uid, gid)) = peer(&stream) else {
+                continue;
+            };
+            let (grant, rx) = mpsc::sync_channel(1);
+            let (ready, registered) = mpsc::sync_channel(1);
+            let deadline = Instant::now() + APPROVAL_WAIT;
+            let mut guard = pending.lock().unwrap();
+            let Some(queue) = guard.as_mut() else {
+                continue;
+            };
+            if queue.len() >= MAX_CLIENTS {
+                continue;
+            }
+            queue.insert(
+                id,
+                Pending {
+                    deadline,
+                    grant,
+                    registered,
+                },
+            );
+            drop(guard);
+            eprintln!("Pending {id} pid={pid} uid={uid} gid={gid}");
+            Admission::Await(rx, deadline, pending.clone(), ready)
+        } else {
+            Admission::Direct(slots.clone())
+        };
+        let wake = wake.clone();
+        let display = display.clone();
+        thread::Builder::new().spawn(move || {
+            let (token, ready) = match admission {
+                Admission::Direct(slot) => (slot, None),
+                Admission::Await(rx, deadline, queue, ready) => {
+                    let decision =
+                        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                    if let Some(q) = queue.lock().unwrap().as_mut() {
+                        q.remove(&id);
+                    }
+                    let Ok(slot) = decision else { return };
+                    (slot, Some(ready))
+                }
+            };
+            // Keep one admission token until both halves exit, even on half-close.
+            let slot = Arc::new(token);
+            let session = Session { id, display };
+            let run = || -> io::Result<()> {
+                stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+                if !input {
+                    return serve(&stream, &stream, session, start);
+                }
+                let writer = stream.try_clone()?;
+                let (outgoing, frames) = std::sync::mpsc::sync_channel(OUTBOUND_FRAMES);
+                let shutdown = stream.try_clone()?;
+                session
+                    .display
+                    .lock()
+                    .unwrap()
+                    .wm
+                    .attach_socket(id, shutdown, outgoing.clone());
+                if let Some(ready) = ready {
+                    let _ = ready.send(());
+                }
+                let writer_slot = slot.clone();
+                thread::Builder::new().spawn(move || {
+                    let _slot = writer_slot;
+                    if super::write_frames(&writer, frames, start, None).is_err() {
+                        let _ = writer.shutdown(std::net::Shutdown::Both);
+                    }
+                })?;
+                super::serve_with_input(
+                    &stream,
+                    io::sink(),
+                    session,
+                    start,
+                    Some(super::InputPort {
+                        outgoing,
+                        repaint: None,
+                        layout: Some(wake.clone()),
+                    }),
+                )
+            };
+            let result = run();
+            drop(slot);
+            let _ = wake.try_send(());
+            if let Err(err) = result {
+                eprintln!("Session {id}: {err}");
+            }
+        })?;
+    }
+    Ok(())
+}

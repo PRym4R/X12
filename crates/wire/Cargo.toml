@@ -1,0 +1,6 @@
+[package]
+name = "x12-wire"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"

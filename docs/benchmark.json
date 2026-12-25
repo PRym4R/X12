@@ -1,0 +1,127 @@
+{
+  "n": 100,
+  "warm": 8,
+  "hz": 100,
+  "results": [
+    {
+      "name": "sync",
+      "transport": "unix",
+      "batch": false,
+      "requests": 1,
+      "waits": 1,
+      "bytes": 56,
+      "p50_ms": 0.083,
+      "p99_ms": 0.207,
+      "cpu_ms": 0,
+      "wire_MiB_s": 0.544
+    },
+    {
+      "name": "sync",
+      "transport": "ssh",
+      "batch": false,
+      "requests": 1,
+      "waits": 1,
+      "bytes": 56,
+      "p50_ms": 0.686,
+      "p99_ms": 0.911,
+      "cpu_ms": 0,
+      "wire_MiB_s": 0.076
+    },
+    {
+      "name": "draw",
+      "transport": "unix",
+      "batch": false,
+      "requests": 10,
+      "waits": 10,
+      "bytes": 760,
+      "p50_ms": 0.774,
+      "p99_ms": 1.1,
+      "cpu_ms": 40,
+      "wire_MiB_s": 0.908
+    },
+    {
+      "name": "draw",
+      "transport": "ssh",
+      "batch": false,
+      "requests": 10,
+      "waits": 10,
+      "bytes": 760,
+      "p50_ms": 6.973,
+      "p99_ms": 7.524,
+      "cpu_ms": 80,
+      "wire_MiB_s": 0.103
+    },
+    {
+      "name": "draw",
+      "transport": "unix",
+      "batch": true,
+      "requests": 10,
+      "waits": 1,
+      "bytes": 760,
+      "p50_ms": 0.208,
+      "p99_ms": 0.353,
+      "cpu_ms": 10,
+      "wire_MiB_s": 3.213
+    },
+    {
+      "name": "draw",
+      "transport": "ssh",
+      "batch": true,
+      "requests": 10,
+      "waits": 1,
+      "bytes": 760,
+      "p50_ms": 0.839,
+      "p99_ms": 1.266,
+      "cpu_ms": 10,
+      "wire_MiB_s": 0.824
+    },
+    {
+      "name": "rgb",
+      "transport": "unix",
+      "batch": false,
+      "requests": 3,
+      "waits": 3,
+      "bytes": 24772,
+      "p50_ms": 0.427,
+      "p99_ms": 0.72,
+      "cpu_ms": 20,
+      "wire_MiB_s": 51.728
+    },
+    {
+      "name": "rgb",
+      "transport": "ssh",
+      "batch": false,
+      "requests": 3,
+      "waits": 3,
+      "bytes": 24772,
+      "p50_ms": 3.273,
+      "p99_ms": 3.953,
+      "cpu_ms": 90,
+      "wire_MiB_s": 7.151
+    },
+    {
+      "name": "rgb",
+      "transport": "unix",
+      "batch": true,
+      "requests": 3,
+      "waits": 1,
+      "bytes": 24772,
+      "p50_ms": 0.241,
+      "p99_ms": 0.414,
+      "cpu_ms": 20,
+      "wire_MiB_s": 90.668
+    },
+    {
+      "name": "rgb",
+      "transport": "ssh",
+      "batch": true,
+      "requests": 3,
+      "waits": 1,
+      "bytes": 24772,
+      "p50_ms": 1.776,
+      "p99_ms": 2.174,
+      "cpu_ms": 70,
+      "wire_MiB_s": 13.206
+    }
+  ]
+}

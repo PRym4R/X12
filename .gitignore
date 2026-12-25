@@ -1,0 +1,8 @@
+/govnokod/
+/scripts/run.ps1
+*.exe
+*.qcow2
+/target/
+__pycache__/
+/experiments/windows/bin/
+/local-data/

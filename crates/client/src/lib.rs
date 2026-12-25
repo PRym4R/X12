@@ -1,0 +1,417 @@
+//! Ordered calls and bounded submission of drawing requests.
+use std::{
+    collections::VecDeque,
+    io::{self, Read, Write},
+};
+use x12_wire::Frame;
+mod batch;
+mod ffi;
+#[cfg(unix)]
+mod unix;
+
+#[repr(C)]
+#[derive(Debug, PartialEq)]
+pub struct Event {
+    pub kind: u32,
+    pub window: u32,
+    pub a: u32,
+    pub b: u32,
+}
+
+pub struct Client {
+    reader: Box<dyn Read>,
+    writer: Box<dyn Write>,
+    seq: u64,
+    events: VecDeque<Event>,
+    failed: bool,
+    capabilities: Option<u32>,
+    event_limit: usize,
+    image: Option<(u32, u32, u32)>,
+    batch: batch::Batch,
+    partial: Vec<u8>,
+    #[cfg(unix)]
+    socket: Option<std::os::unix::net::UnixStream>,
+}
+fn word(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes(bytes[..4].try_into().unwrap())
+}
+
+impl Client {
+    pub fn open(reader: impl Read + 'static, writer: impl Write + 'static) -> Result<Self, i32> {
+        Self::connect(reader, writer, None)
+    }
+    pub fn open_v02(
+        reader: impl Read + 'static,
+        writer: impl Write + 'static,
+        required: u32,
+        optional: u32,
+    ) -> Result<Self, i32> {
+        Self::connect(reader, writer, Some((required, optional)))
+    }
+    pub fn capabilities(&self) -> Option<u32> {
+        self.capabilities
+    }
+    fn connect(
+        reader: impl Read + 'static,
+        writer: impl Write + 'static,
+        offer: Option<(u32, u32)>,
+    ) -> Result<Self, i32> {
+        let mut c = Self {
+            reader: Box::new(reader),
+            writer: Box::new(writer),
+            seq: 0,
+            events: VecDeque::new(),
+            failed: false,
+            capabilities: None,
+            event_limit: 12,
+            image: None,
+            batch: Default::default(),
+            partial: Vec::new(),
+            #[cfg(unix)]
+            socket: None,
+        };
+        if let Some((required, optional)) = offer {
+            let reply = c.call(0, &[0, 2, required, optional], 32)?;
+            let mut words = reply.chunks_exact(4).map(word);
+            let [id, major, minor, max, side, images, event, bits] =
+                std::array::from_fn(|_| words.next().unwrap());
+            if id == 0
+                || (major, minor) != (0, 2)
+                || max != x12_wire::MAX as u32
+                || side == 0
+                || images == 0
+                || !(12..=x12_wire::EVENT_LIMIT as u32).contains(&event)
+                || (bits & x12_wire::CAP_EVENT_EXTENSIONS == 0 && event != 12)
+                || bits & required != required
+                || bits & !(required | optional) != 0
+            {
+                return Err(-1);
+            }
+            c.capabilities = Some(bits);
+            c.event_limit = event as usize;
+        } else {
+            c.call(0, &[], 16)?;
+        }
+        Ok(c)
+    }
+    fn read(&mut self) -> Result<Frame, i32> {
+        // Keep exactly one incomplete frame. Never consume the next frame
+        // from the socket, so poll readiness remains meaningful.
+        loop {
+            let target = if self.partial.len() < x12_wire::HEADER {
+                x12_wire::HEADER
+            } else {
+                let length = word(&self.partial[4..]) as usize;
+                if !(x12_wire::HEADER..=x12_wire::MAX).contains(&length) {
+                    return Err(-1);
+                }
+                length
+            };
+            let have = self.partial.len();
+            if have == target {
+                let result = Frame::read(self.partial.as_slice());
+                self.partial.clear();
+                return result.map_err(|_| -1)?.ok_or(-1);
+            }
+            self.partial.resize(target, 0);
+            match self.reader.read(&mut self.partial[have..]) {
+                Ok(0) => return Err(-1),
+                Ok(n) => self.partial.truncate(have + n),
+                Err(e) => {
+                    self.partial.truncate(have);
+                    match e.kind() {
+                        io::ErrorKind::Interrupted => continue,
+                        io::ErrorKind::WouldBlock => {
+                            self.failed = false;
+                            return Err(-3);
+                        }
+                        _ => return Err(-1),
+                    }
+                }
+            }
+        }
+    }
+    fn event(&self, f: Frame) -> Result<Option<Event>, i32> {
+        if self.seq == 0
+            || f.kind != 3
+            || f.major != 1
+            || f.seq != self.seq
+            || f.data.len() > self.event_limit
+            || self.capabilities.is_some_and(|bits| bits & 2 == 0)
+        {
+            return Err(-1);
+        }
+        let extended = self.capabilities.unwrap_or_default() & x12_wire::CAP_EVENT_EXTENSIONS != 0;
+        if extended && f.minor & x12_wire::OPTIONAL_EVENT != 0 {
+            return Ok(None);
+        }
+        if !matches!(f.minor, 1..=5) || f.data.len() < 12 {
+            return Err(-1);
+        }
+        Ok(Some(Event {
+            kind: f.minor as u32,
+            window: word(&f.data),
+            a: word(&f.data[4..]),
+            b: word(&f.data[8..]),
+        }))
+    }
+    pub fn next_event(&mut self) -> Result<Event, i32> {
+        if self.failed {
+            return Err(-1);
+        }
+        if let Some(e) = self.events.pop_front() {
+            return Ok(e);
+        }
+        if self.batch.busy() {
+            return Err(-2);
+        }
+        self.failed = true;
+        loop {
+            let f = self.read()?;
+            if let Some(event) = self.event(f)? {
+                self.failed = false;
+                return Ok(event);
+            }
+        }
+    }
+    fn call(&mut self, op: u16, args: &[u32], size: usize) -> Result<Vec<u8>, i32> {
+        let data = args.iter().flat_map(|v| v.to_be_bytes()).collect();
+        let reply = self.call_bytes(op, data, size)?;
+        match (op, args) {
+            (2, &[id, w, h]) => self.image = Some((id, w, h)),
+            (5, _) => self.image = None,
+            _ => {}
+        }
+        Ok(reply)
+    }
+    fn call_bytes(&mut self, op: u16, data: Vec<u8>, size: usize) -> Result<Vec<u8>, i32> {
+        if self.batch.busy() {
+            return Err(-2);
+        }
+        if self.failed {
+            return Err(-1);
+        }
+        self.failed = true;
+        let seq = self.seq.checked_add(1).ok_or(-1)?;
+        let req = Frame {
+            kind: 0,
+            major: 0,
+            minor: op,
+            seq,
+            time: 0,
+            data,
+        };
+        req.write(&mut self.writer)
+            .and_then(|_| self.writer.flush())
+            .map_err(|_| -1)?;
+        self.reply(seq, op, size)
+    }
+    fn reply(&mut self, seq: u64, op: u16, size: usize) -> Result<Vec<u8>, i32> {
+        self.failed = true;
+        loop {
+            let f = self.read()?;
+            if f.kind == 3 {
+                let Some(event) = self.event(f)? else {
+                    continue;
+                };
+                if self.events.len() >= 256 {
+                    return Err(-1);
+                }
+                self.events.push_back(event);
+                continue;
+            }
+            if f.seq != seq || f.major != 0 || f.minor != op {
+                return Err(-1);
+            }
+            self.seq = seq;
+            match f.kind {
+                1 if f.data.len() == size => {
+                    self.failed = false;
+                    return Ok(f.data);
+                }
+                2 if f.data.len() == 4 && (1..=6).contains(&word(&f.data)) => {
+                    self.failed = false;
+                    return Err(word(&f.data) as i32);
+                }
+                _ => return Err(-1),
+            }
+        }
+    }
+    fn rgb_strips<'a>(
+        &self,
+        id: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        pixels: &'a [u8],
+    ) -> Result<impl ExactSizeIterator<Item = Vec<u8>> + 'a, i32> {
+        if self.failed {
+            return Err(-1);
+        }
+        if self.capabilities.unwrap_or_default() & x12_wire::CAP_RGB_RECT == 0 {
+            return Err(1);
+        }
+        let (_, iw, ih) = self.image.filter(|v| v.0 == id).ok_or(4)?;
+        if w == 0 || h == 0 || x >= iw || y >= ih || w > iw - x || h > ih - y {
+            return Err(2);
+        }
+        let stride = (w as usize).checked_mul(3).ok_or(2)?;
+        if stride.checked_mul(h as usize) != Some(pixels.len()) {
+            return Err(2);
+        }
+        let rows = (x12_wire::MAX - x12_wire::HEADER - x12_wire::RGB_PREFIX) / stride;
+        if rows == 0 {
+            return Err(3);
+        }
+        Ok(pixels
+            .chunks(rows * stride)
+            .enumerate()
+            .map(move |(i, strip)| {
+                let mut data = Vec::with_capacity(x12_wire::RGB_PREFIX + strip.len());
+                data.extend(
+                    [
+                        id,
+                        x,
+                        y + (i * rows) as u32,
+                        w,
+                        (strip.len() / stride) as u32,
+                    ]
+                    .into_iter()
+                    .flat_map(u32::to_be_bytes),
+                );
+                data.extend_from_slice(strip);
+                data
+            }))
+    }
+    /// Upload tightly packed RGB24 rows. Each strip commits independently.
+    pub fn upload_rgb(
+        &mut self,
+        id: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        pixels: &[u8],
+    ) -> Result<(), i32> {
+        for data in self.rgb_strips(id, x, y, w, h, pixels)? {
+            self.call_bytes(x12_wire::RGB_RECT, data, 0)?;
+        }
+        Ok(())
+    }
+    pub fn bitmap(&mut self, id: u32, bg: u32, fg: u32, rows: &[u32]) -> Result<(), i32> {
+        if rows.len() > (x12_wire::MAX - x12_wire::HEADER) / 4 - 3 {
+            return Err(2);
+        }
+        let mut args = vec![id, bg, fg];
+        args.extend_from_slice(rows);
+        self.call(12, &args, 0).map(|_| ())
+    }
+    pub fn read_pixel(&mut self, id: u32, x: u32, y: u32) -> Result<u32, i32> {
+        self.call(4, &[id, x, y], 4).map(|v| word(&v))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn stream(bits: u32, limit: u32, frames: &[(u8, u16, u64, usize)]) -> Result<Client, i32> {
+        let mut buf = vec![];
+        Frame {
+            kind: 1,
+            major: 0,
+            minor: 0,
+            seq: 1,
+            time: 0,
+            data: [1, 0, 2, 65536, 1024, 1, limit, bits]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect(),
+        }
+        .write(&mut buf)
+        .unwrap();
+        for &(kind, minor, seq, len) in frames {
+            Frame {
+                kind,
+                major: if kind == 3 { 1 } else { 0 },
+                minor,
+                seq,
+                time: 0,
+                data: vec![1; len],
+            }
+            .write(&mut buf)
+            .unwrap();
+        }
+        Client::open_v02(io::Cursor::new(buf), io::sink(), bits, 0)
+    }
+    #[test]
+    fn skip_optional_events_in_both_read_paths() {
+        let mut frames = vec![(3, 0x8001, 1, 7); 257];
+        frames.extend([
+            (3, 1, 1, 16),
+            (1, 1, 2, 0),
+            (3, 0xffff, 2, 0),
+            (3, 2, 2, 12),
+        ]);
+        let mut client = stream(6, 16, &frames).unwrap();
+        client.sync().unwrap();
+        let event = client.next_event().unwrap();
+        assert_eq!(
+            (event.kind, event.window, event.a, event.b),
+            (1, 0x01010101, 0x01010101, 0x01010101)
+        );
+        assert_eq!(client.next_event().unwrap().kind, 2);
+    }
+    #[test]
+    fn reject_incompatible_event_streams() {
+        for (bits, limit, minor, seq, len) in [
+            (6, 16, 6, 1, 12),
+            (6, 16, 1, 1, 11),
+            (6, 16, 0x8000, 1, 17),
+            (6, 16, 0x8001, 0, 1),
+            (2, 12, 0x8001, 1, 1),
+            (0, 12, 1, 1, 12),
+        ] {
+            let mut client = stream(bits, limit, &[(3, minor, seq, len), (1, 1, 2, 0)]).unwrap();
+            assert!(client.sync().is_err());
+            assert!(client.next_event().is_err());
+        }
+        assert!(stream(6, 257, &[]).is_err());
+        assert!(stream(2, 16, &[]).is_err());
+    }
+    #[test]
+    fn preserves_events_during_sync() {
+        let mut bytes = vec![];
+        for (kind, major, minor, seq, words) in [
+            (1, 0, 0, 1, vec![1u32, 65536, 1024, 1]),
+            (3, 1, 1, 1, vec![5, 8, 9]),
+            (3, 1, 2, 1, vec![5, 57, 1]),
+            (1, 0, 1, 2, vec![]),
+        ] {
+            Frame {
+                kind,
+                major,
+                minor,
+                seq,
+                time: 0,
+                data: words.into_iter().flat_map(u32::to_be_bytes).collect(),
+            }
+            .write(&mut bytes)
+            .unwrap();
+        }
+        let mut c = Client::open(io::Cursor::new(bytes), io::sink()).unwrap();
+        c.sync().unwrap();
+        assert_eq!(
+            c.next_event().unwrap(),
+            Event {
+                kind: 1,
+                window: 5,
+                a: 8,
+                b: 9
+            }
+        );
+        assert_eq!(c.next_event().unwrap().a, 57);
+        assert!(c.next_event().is_err());
+        assert!(c.sync().is_err());
+    }
+}

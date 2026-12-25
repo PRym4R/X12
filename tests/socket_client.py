@@ -1,0 +1,59 @@
+"""Exercise concurrent Draft 0.1 sessions through an actual Unix socket."""
+import socket
+import struct
+
+HEADER = struct.Struct(">4sIBBHQQ")
+SERVER = "target/debug/x12-server"
+
+
+def receive(sock, count):
+    data = bytearray()
+    while len(data) < count:
+        part = sock.recv(count - len(data))
+        if not part:
+            raise EOFError("connection closed")
+        data.extend(part)
+    return data
+
+
+class Client:
+    def __init__(self, stack, path, *, v02=False):
+        self.sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+        self.sock.settimeout(4)
+        self.sock.connect(str(path))
+        self.seq = 0
+        if v02:
+            self.namespace, *limits = self.call(0, 0, 2, 2, 5)
+            assert limits == [0, 2, 65536, 1024, 1, 256, 7]
+            return
+        self.namespace, *limits = self.call(0)
+        assert limits == [65536, 1024, 1]
+
+    def call(self, op, *args, error=None):
+        self.seq += 1
+        body = struct.pack(f">{len(args)}I", *args)
+        self.sock.sendall(HEADER.pack(b"X12\x01", 28 + len(body), 0, 0,
+                                      op, self.seq, 0) + body)
+        magic, n, kind, major, minor, seq, _ = HEADER.unpack(receive(self.sock, 28))
+        assert (magic, major, minor, seq) == (b"X12\x01", 0, op, self.seq)
+        assert 28 <= n <= 65536 and n % 4 == 0
+        reply = struct.unpack(f">{(n-28)//4}I", receive(self.sock, n-28))
+        if error is not None:
+            assert kind == 2 and reply == (error,)
+        else:
+            assert kind == 1, (op, reply)
+        return reply
+
+    def event(self, minor, args):
+        magic, n, kind, major, op, seq, _ = HEADER.unpack(receive(self.sock, 28))
+        assert (magic, n, kind, major, op, seq) == (b"X12\x01", 40, 3, 1, minor, self.seq)
+        assert struct.unpack(">III", receive(self.sock, 12)) == args
+
+    def paint(self, color):
+        self.call(2, 1, 1, 1)
+        self.call(3, 1, 0, 0, 1, 1, color)
+        self.call(7, 1, 0, 0, 1, 1)
+        self.call(8, 1, 1)
+
+    def pixel(self):
+        return self.call(10, 0, 0, 1, 1)[0]

@@ -1,0 +1,489 @@
+use super::{Display, HEIGHT, WIDTH};
+use std::{collections::HashMap, sync::mpsc::SyncSender};
+use x12_wire::Frame;
+
+type Target = (u32, u32);
+
+#[derive(Clone, Copy)]
+pub(crate) struct Geometry {
+    pub minimum: (u32, u32),
+    pub grip: u32,
+    pub title_flags: u32,
+    pub body_flags: u32,
+}
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            minimum: (120, 80),
+            grip: 12,
+            title_flags: 7,
+            body_flags: 3,
+        }
+    }
+}
+#[derive(Default)]
+pub(crate) struct Policy {
+    pub(crate) unmanaged: bool,
+    pub(crate) geometry: Geometry,
+    pub(super) focus: Option<Target>,
+    dragging: bool,
+    pub(super) tracking: bool,
+    pub(super) corner: Option<(i32, i32)>,
+    outputs: HashMap<u32, SyncSender<Frame>>,
+    #[cfg(unix)]
+    sockets: HashMap<u32, std::os::unix::net::UnixStream>,
+}
+
+impl Policy {
+    #[cfg(unix)]
+    pub fn attach_socket(
+        &mut self,
+        owner: u32,
+        socket: std::os::unix::net::UnixStream,
+        tx: SyncSender<Frame>,
+    ) {
+        self.sockets.insert(owner, socket);
+        self.attach(owner, tx);
+    }
+    #[cfg(unix)]
+    pub fn shutdown(&self, owner: u32) -> bool {
+        self.sockets
+            .get(&owner)
+            .is_some_and(|socket| socket.shutdown(std::net::Shutdown::Both).is_ok())
+    }
+    pub fn attach(&mut self, owner: u32, tx: SyncSender<Frame>) {
+        self.outputs.insert(owner, tx);
+    }
+    pub(super) fn forget(&mut self, owner: u32, id: Option<u32>) {
+        if id.is_none() {
+            self.outputs.remove(&owner);
+            #[cfg(unix)]
+            self.sockets.remove(&owner);
+        }
+        if self
+            .focus
+            .is_some_and(|(o, w)| o == owner && (id.is_none() || id == Some(w)))
+        {
+            self.focus = None;
+            self.dragging = false;
+            self.tracking = false;
+            self.corner = None;
+        }
+    }
+    pub(super) fn emit(&self, (owner, id): Target, minor: u16, a: u32, b: u32) -> bool {
+        if let Some(tx) = self.outputs.get(&owner) {
+            let event = Frame {
+                kind: 3,
+                major: 1,
+                minor,
+                seq: 0,
+                time: 0,
+                data: [id, a, b].into_iter().flat_map(u32::to_be_bytes).collect(),
+            };
+            if tx.try_send(event).is_ok() {
+                return true;
+            }
+            // Never block under the display lock or silently lose transitions.
+            // Closing both directions wakes a blocked reader and writer.
+            #[cfg(unix)]
+            self.shutdown(owner);
+        }
+        false
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn full_input_queue_closes_only_its_socket() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc::sync_channel;
+    let mut policy = Policy::default();
+    let (slow, mut peer) = UnixStream::pair().unwrap();
+    peer.set_read_timeout(Some(std::time::Duration::from_secs(1)))
+        .unwrap();
+    let (tx, _rx) = sync_channel(1);
+    policy.attach_socket(1, slow, tx);
+    let (tx, rx) = sync_channel(1);
+    policy.attach(2, tx);
+    assert!(policy.emit((1, 1), 1, 0, 0));
+    assert!(!policy.emit((1, 1), 2, 57, 1));
+    assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+    assert!(policy.emit((2, 1), 2, 57, 1));
+    assert_eq!(rx.try_recv().unwrap().minor, 2);
+    policy.forget(1, None);
+    assert!(!policy.shutdown(1));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Hit {
+    generation: u64,
+    pub fields: [u32; 11],
+}
+
+impl Hit {
+    pub fn default_action(self, policy: Geometry) -> [u32; 3] {
+        let [_, _, x, y, _, _, _, ly, title, _, _] = self.fields;
+        [
+            if ly < title {
+                policy.title_flags
+            } else {
+                policy.body_flags
+            },
+            x,
+            y,
+        ]
+    }
+    pub fn clipped(self) -> bool {
+        let [_, _, x, y, w, h, ..] = self.fields;
+        !super::fits(x, y, w, h)
+    }
+    pub fn valid(self, [flags, x, y]: [u32; 3]) -> bool {
+        let [_, _, _, _, w, h, _, ly, title, _, _] = self.fields;
+        flags <= 7
+            && (flags & 4 == 0 || (flags & 1 != 0 && ly < title))
+            && (super::fits(x, y, w, h) || (x, y) == (self.fields[2], self.fields[3]))
+    }
+}
+
+impl Display {
+    pub fn hit(&self, x: u32, y: u32) -> Option<Hit> {
+        if x >= WIDTH || y >= HEIGHT {
+            return None;
+        }
+        let (x, y) = (x as i32, y as i32);
+        let win = self.stack.iter().rev().find(|w| {
+            !w.chrome.hidden
+                && w.frame.is_some()
+                && x >= w.x
+                && y >= w.y
+                && x < w.x + w.w as i32
+                && y < w.y + w.h as i32
+        })?;
+        if win.mask == 0 {
+            return None;
+        }
+        Some(Hit {
+            generation: win.generation,
+            fields: [
+                win.owner,
+                win.id,
+                win.x as u32,
+                win.y as u32,
+                win.w,
+                win.h,
+                (x - win.x) as u32,
+                (y - win.y) as u32,
+                if self.wm.unmanaged { 0 } else { win.title },
+                WIDTH,
+                HEIGHT,
+            ],
+        })
+    }
+    pub fn apply_press(&mut self, x: u32, y: u32, hit: Option<Hit>, action: [u32; 3]) {
+        self.wm.corner = None;
+        self.wm.focus = None;
+        self.wm.dragging = false;
+        self.wm.tracking = false;
+        let Some(hit) = hit else { return };
+        // Never deliver a delayed decision to a replacement window.
+        if self.hit(x, y) != Some(hit) || !hit.valid(action) {
+            return;
+        }
+        let [owner, id, _, _, _, _, lx, ly, title, _, _] = hit.fields;
+        let index = self
+            .stack
+            .iter()
+            .position(|w| w.generation == hit.generation)
+            .unwrap();
+        let mut win = self.stack.remove(index);
+        let [flags, left, top] = action;
+        win.x = left as i32;
+        win.y = top as i32;
+        if flags & 1 != 0 {
+            self.wm.focus = Some((owner, id));
+        }
+        self.wm.dragging = flags & 4 != 0;
+        let grip = self.wm.geometry.grip;
+        if !self.wm.unmanaged
+            && !hit.clipped()
+            && win.chrome.restore.is_none()
+            && win.mask & 4 != 0
+            && win.w >= grip
+            && win.h >= title + grip
+            && ly >= title
+            && win.w - lx <= grip
+            && win.h - ly <= grip
+            && flags & 3 == 3
+        {
+            if win.pending.is_none() {
+                self.wm.corner = Some((0, 0));
+            }
+        } else if ly >= title && win.mask & 1 != 0 {
+            let sent = self.wm.emit((owner, id), 1, lx, ly);
+            self.wm.tracking = sent && flags & 1 != 0 && win.mask & 16 != 0;
+        }
+        if flags & 2 != 0 {
+            self.stack.push(win)
+        } else {
+            self.stack.insert(index, win)
+        }
+    }
+    #[cfg(test)]
+    fn press(&mut self, x: u32, y: u32) {
+        let h = self.hit(x, y);
+        self.apply_press(
+            x,
+            y,
+            h,
+            h.map(|hit| hit.default_action(self.wm.geometry))
+                .unwrap_or_default(),
+        );
+    }
+    pub fn resize_focus(&mut self, dx: i32, dy: i32) {
+        if self.wm.unmanaged || self.wm.corner.is_some() {
+            return;
+        }
+        let Some(target) = self.wm.focus else { return };
+        let Some(w) = self.stack.iter_mut().find(|w| (w.owner, w.id) == target) else {
+            return;
+        };
+        if w.chrome.restore.is_some() || w.mask & 4 == 0 || w.pending.is_some() {
+            return;
+        }
+        let width = (w.w as i32)
+            .saturating_add(dx)
+            .clamp(self.wm.geometry.minimum.0.min(w.w) as i32, WIDTH as i32)
+            as u32;
+        let height = (w.h as i32).saturating_add(dy).clamp(
+            self.wm.geometry.minimum.1.min(w.h).max(w.title) as i32,
+            HEIGHT as i32,
+        ) as u32;
+        if (width, height) != (w.w, w.h) && self.wm.emit(target, 3, width, height) {
+            w.propose(width, height);
+        }
+    }
+    pub fn cancel_drag(&mut self) {
+        self.wm.dragging = false;
+        self.wm.tracking = false;
+        self.wm.corner = None;
+    }
+    pub fn pointer_motion(&self, x: u32, y: u32) {
+        if !self.wm.tracking {
+            return;
+        }
+        if let Some(w) = self
+            .stack
+            .iter()
+            .find(|w| Some((w.owner, w.id)) == self.wm.focus)
+        {
+            self.wm.emit(
+                (w.owner, w.id),
+                4,
+                (i64::from(x) - i64::from(w.x)).clamp(0, i64::from(w.w - 1)) as u32,
+                (i64::from(y) - i64::from(w.y)).clamp(0, i64::from(w.h - 1)) as u32,
+            );
+        }
+    }
+    pub fn release(&mut self) {
+        self.wm.dragging = false;
+        self.wm.tracking = false;
+        if let Some((dx, dy)) = self.wm.corner.take() {
+            let Some(win) = self
+                .stack
+                .iter()
+                .find(|w| Some((w.owner, w.id)) == self.wm.focus)
+            else {
+                return;
+            };
+            let (width, height) = preview(win, dx, dy, self.wm.geometry);
+            self.resize_focus(
+                (width as i32) - (win.w as i32),
+                (height as i32) - (win.h as i32),
+            );
+        }
+    }
+    pub fn apply_initial_focus(&mut self, owner: u32, id: u32) {
+        if self
+            .stack
+            .iter()
+            .any(|w| w.owner == owner && w.id == id && w.frame.is_some() && w.mask != 0)
+        {
+            self.wm.focus = Some((owner, id));
+        }
+    }
+    pub fn keyboard(&self, code: u32, state: u32) -> bool {
+        let Some(target) = self.wm.focus else {
+            return false;
+        };
+        if !self
+            .stack
+            .iter()
+            .any(|w| (w.owner, w.id) == target && w.mask & 8 != 0)
+        {
+            return false;
+        }
+        self.wm.emit(target, 2, code, state);
+        true
+    }
+    pub fn key(&self, code: u32) {
+        if let Some(target) = self.wm.focus {
+            if self
+                .stack
+                .iter()
+                .any(|w| (w.owner, w.id) == target && w.mask & 2 != 0)
+            {
+                self.wm.emit(target, 2, code, 1);
+            }
+        }
+    }
+    pub fn move_focus(&mut self, dx: i32, dy: i32, drag: bool) -> bool {
+        if self.wm.unmanaged {
+            return false;
+        }
+        if let Some((x, y)) = &mut self.wm.corner {
+            if !drag {
+                return false;
+            }
+            *x = x.saturating_add(dx);
+            *y = y.saturating_add(dy);
+            return true;
+        }
+        if drag && !self.wm.dragging {
+            return false;
+        }
+        if let Some(win) = self
+            .stack
+            .iter_mut()
+            .find(|w| Some((w.owner, w.id)) == self.wm.focus)
+        {
+            if win.chrome.restore.is_some() {
+                return false;
+            }
+            win.x = win.x.saturating_add(dx).clamp(0, (WIDTH - win.w) as i32);
+            win.y = win.y.saturating_add(dy).clamp(0, (HEIGHT - win.h) as i32);
+            return true;
+        }
+        false
+    }
+    pub(super) fn overlay_key(&self) -> Option<[u32; 6]> {
+        let w = self
+            .stack
+            .iter()
+            .rev()
+            .find(|w| !w.chrome.hidden && w.frame.is_some())
+            .filter(|w| Some((w.owner, w.id)) == self.wm.focus)?;
+        if !super::fits(w.x as u32, w.y as u32, w.w, w.h) {
+            return None;
+        }
+        let (width, height, flags) = if let Some((dx, dy)) = self.wm.corner {
+            let (a, b) = preview(w, dx, dy, self.wm.geometry);
+            (a, b, 1)
+        } else {
+            (
+                w.w,
+                w.h,
+                if w.chrome.restore.is_none() && w.mask & 4 != 0 {
+                    2
+                } else {
+                    0
+                },
+            )
+        };
+        Some([w.x as u32, w.y as u32, width, height, w.title, flags])
+    }
+    pub fn desktop(&self) -> Vec<u32> {
+        let mut p = self.snapshot(None, 0, 0, WIDTH, HEIGHT);
+        if let Some((key, rects)) = &self.overlay {
+            if Some(*key) == self.overlay_key() {
+                for &[x, y, w, h, rgb] in rects {
+                    for row in y..y + h {
+                        let i = (row * WIDTH + x) as usize;
+                        p[i..i + w as usize].fill(rgb);
+                    }
+                }
+            }
+        }
+        self.paint_shelf(&mut p);
+        p
+    }
+}
+
+fn preview(win: &super::Window, dx: i32, dy: i32, policy: Geometry) -> (u32, u32) {
+    let width = (win.w as i32)
+        .saturating_add(dx)
+        .clamp(win.w.min(policy.minimum.0) as i32, WIDTH as i32 - win.x);
+    let height = (win.h as i32).saturating_add(dy).clamp(
+        win.h.min(policy.minimum.1).max(win.title) as i32,
+        HEIGHT as i32 - win.y,
+    );
+    (width as u32, height as u32)
+}
+#[test]
+fn same_id_drag_and_reuse() {
+    use crate::Image;
+    let mut d = Display::default();
+    let im = Image {
+        id: 1,
+        w: 4,
+        h: 4,
+        pixels: vec![0; 16],
+    };
+    for owner in [1, 2] {
+        d.execute(owner, 7, &[1, owner, 1, 4, 4], None).unwrap();
+        d.execute(owner, 8, &[1, 1], Some(&im)).unwrap();
+        d.execute(owner, 11, &[1, 3, 1], None).unwrap();
+    }
+    d.press(3, 2);
+    assert_eq!(d.wm.focus, Some((2, 1)));
+    assert!(!d.move_focus(5, 5, true));
+    d.press(1, 1);
+    assert_eq!(d.wm.focus, Some((1, 1)));
+    assert!(d.move_focus(1, 0, true));
+    d.release();
+    assert!(!d.move_focus(1, 0, true));
+    d.execute(1, 9, &[1], None).unwrap();
+    assert_eq!(d.wm.focus, None);
+    d.press(3, 2);
+    d.disconnect(2);
+    assert_eq!(d.wm.focus, None);
+}
+
+#[test]
+fn corner_commits_on_release_only() {
+    use crate::Image;
+    let mut d = Display::default();
+    let im = Image {
+        id: 1,
+        w: 200,
+        h: 100,
+        pixels: vec![0; 20000],
+    };
+    let (tx, events) = std::sync::mpsc::sync_channel(4);
+    d.wm.attach(1, tx);
+    d.execute(1, 7, &[7, 400, 250, 200, 100], None).unwrap();
+    d.execute(1, 8, &[7, 1], Some(&im)).unwrap();
+    d.execute(1, 11, &[7, 7, 24], None).unwrap();
+    d.press(596, 346);
+    d.move_focus(-100, -90, true);
+    assert_eq!(d.overlay_key(), Some([400, 250, 120, 80, 24, 1]));
+    d.cancel_drag();
+    d.release();
+    assert!(events.try_recv().is_err());
+    d.press(596, 346);
+    d.move_focus(100, 100, true);
+    assert!(events.try_recv().is_err());
+    d.release();
+    let f = events.try_recv().unwrap();
+    assert_eq!(f.minor, 3);
+    assert_eq!(
+        f.data,
+        [7u32, 240, 150]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(d.stack[0].w, 200);
+    d.release();
+    assert!(events.try_recv().is_err());
+}

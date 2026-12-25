@@ -1,0 +1,217 @@
+use super::{io, Client, Event};
+use std::{
+    ffi::{c_char, CStr},
+    ptr,
+};
+
+fn handle(result: Result<Client, i32>) -> *mut Client {
+    result.map_or(ptr::null_mut(), |c| Box::into_raw(Box::new(c)))
+}
+
+#[no_mangle]
+pub extern "C" fn x12_stdio() -> *mut Client {
+    handle(Client::open(io::stdin(), io::stdout()))
+}
+
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn x12_connect(path: *const c_char) -> *mut Client {
+    connect_path(path, None)
+}
+#[cfg(unix)]
+#[no_mangle]
+pub unsafe extern "C" fn x12_connect_v02(
+    path: *const c_char,
+    required: u32,
+    optional: u32,
+    enabled: *mut u32,
+) -> *mut Client {
+    if enabled.is_null() {
+        return ptr::null_mut();
+    }
+    let c = connect_path(path, Some((required, optional)));
+    if let Some(client) = c.as_ref() {
+        enabled.write(client.capabilities().unwrap());
+    }
+    c
+}
+#[cfg(unix)]
+unsafe fn connect_path(path: *const c_char, offer: Option<(u32, u32)>) -> *mut Client {
+    use std::{
+        ffi::OsStr,
+        os::unix::{ffi::OsStrExt, net::UnixStream},
+    };
+    if path.is_null() {
+        return ptr::null_mut();
+    }
+    let path = OsStr::from_bytes(CStr::from_ptr(path).to_bytes());
+    let Ok(s) = UnixStream::connect(path) else {
+        return ptr::null_mut();
+    };
+    handle(Client::open_unix(s, offer))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_close(c: *mut Client) {
+    if !c.is_null() {
+        drop(Box::from_raw(c))
+    }
+}
+
+macro_rules! operation {
+ ($name:ident,$symbol:ident,$op:literal $(,$arg:ident)*)=>{
+ impl Client{
+ pub fn $name(&mut self,$($arg:u32),*)->Result<(),i32>{
+ self.call($op,&[$($arg),*],0).map(|_|())
+ }
+ }
+ #[no_mangle]
+ pub unsafe extern "C" fn $symbol(c:*mut Client,$($arg:u32),*)->i32{
+ match c.as_mut(){Some(c)=>c.$name($($arg),*).err().unwrap_or(0),None=>-1}
+ }
+ }
+}
+operation!(sync, x12_sync, 1);
+operation!(create_image, x12_create_image, 2, id, w, h);
+operation!(fill, x12_fill, 3, id, x, y, w, h, rgb);
+operation!(destroy_image, x12_destroy_image, 5, id);
+impl Client {
+    pub fn create_window_at(&mut self, id: u32, x: i32, y: i32, w: u32, h: u32) -> Result<(), i32> {
+        if self.capabilities().is_none() {
+            return Err(1);
+        }
+        self.call(7, &[id, x as u32, y as u32, w, h], 0).map(|_| ())
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn x12_create_window_at(
+    c: *mut Client,
+    id: u32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> i32 {
+    match c.as_mut() {
+        Some(c) => c.create_window_at(id, x, y, w, h).err().unwrap_or(0),
+        None => -1,
+    }
+}
+operation!(create_window, x12_create_window, 7, id, x, y, w, h);
+operation!(present, x12_present, 8, window, image);
+operation!(destroy_window, x12_destroy_window, 9, id);
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_read_pixel(
+    c: *mut Client,
+    id: u32,
+    x: u32,
+    y: u32,
+    out: *mut u32,
+) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).read_pixel(id, x, y) {
+        Ok(v) => {
+            out.write(v);
+            0
+        }
+        Err(e) => e,
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn x12_next_event(c: *mut Client, out: *mut Event) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).next_event() {
+        Ok(v) => {
+            out.write(v);
+            0
+        }
+        Err(e) => e,
+    }
+}
+operation!(subscribe, x12_subscribe, 11, window, mask);
+operation!(select_input, x12_select_input, 11, window, mask, title_rows);
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_upload_rgb(
+    c: *mut Client,
+    id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pixels: *const u8,
+    len: usize,
+) -> i32 {
+    let Some(client) = c.as_mut() else { return -1 };
+    if pixels.is_null() {
+        return -1;
+    }
+    if len > isize::MAX as usize
+        || (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(3))
+            != Some(len)
+    {
+        return 2;
+    }
+    client
+        .upload_rgb(id, x, y, w, h, std::slice::from_raw_parts(pixels, len))
+        .err()
+        .unwrap_or(0)
+}
+
+macro_rules! batch_op {
+    ($name:ident,$symbol:ident $(,$arg:ident)*)=>{
+        #[no_mangle]
+        pub unsafe extern "C" fn $symbol(c:*mut Client,$($arg:u32),*)->i32{
+            match c.as_mut(){Some(c)=>c.$name($($arg),*).err().unwrap_or(0),None=>-1}
+        }
+    }
+}
+batch_op!(queue_fill, x12_queue_fill, image, x, y, w, h, rgb);
+batch_op!(queue_present, x12_queue_present, window, image);
+batch_op!(queue_sync, x12_queue_sync);
+batch_op!(flush_batch, x12_flush_batch);
+batch_op!(next_reply, x12_next_reply);
+#[cfg(unix)]
+batch_op!(try_flush_batch, x12_try_flush_batch);
+#[cfg(unix)]
+batch_op!(try_next_reply, x12_try_next_reply);
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_queue_rgb(
+    c: *mut Client,
+    id: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    pixels: *const u8,
+    len: usize,
+    replies: *mut usize,
+) -> i32 {
+    let Some(c) = c.as_mut() else { return -1 };
+    if pixels.is_null() || replies.is_null() {
+        return -1;
+    }
+    if len > isize::MAX as usize
+        || (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(3))
+            != Some(len)
+    {
+        return 2;
+    }
+    match c.queue_rgb(id, x, y, w, h, std::slice::from_raw_parts(pixels, len)) {
+        Ok(n) => {
+            replies.write(n);
+            0
+        }
+        Err(code) => code,
+    }
+}

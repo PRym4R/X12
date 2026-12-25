@@ -1,0 +1,162 @@
+# X12
+
+**0.1.0 source preview** · Linux x86-64 · Experimental wire drafts 0.1 and 0.2
+
+[Release notes and maintainer handoff](RELEASE.md)
+
+Original code and documentation are dual-licensed under [MIT](LICENSE-MIT)
+or [Apache-2.0](LICENSE-APACHE). The dwm example retains its
+[upstream notice](examples/dwm-x12/LICENSE).
+
+[Draft 0.2](protocol/draft-0.2.md) · [Architecture checklist](docs/ROADMAP.md#architecture-checklist) · [Architecture audit](docs/ARCHITECTURE_AUDIT.md)
+
+X12 explores a network-transparent window system with a software raster
+baseline and replaceable desktop policy. Our first release goal is a small
+system that another developer can build, test and extend independently.
+Longer term, we want to explore a successor to X11.
+
+## Per-connection approval on Linux x86-64
+
+Run `target/debug/x12-server --listen ./new-session --approve-stdin`
+in a trusted terminal. The directory must be new. When a client connects,
+the server prints a pending number and kernel-reported PID, UID and GID.
+Type `allow 1` or `deny 1` for request 1. Use `kick 1` to disconnect an
+approved session. Replace 1 with the actual number. Approval expires
+after 15 seconds if no decision is made. See [operator rules](protocol/wm.md#unix-session-administration).
+
+This mode is opt-in. Ordinary --listen and --input-stdin retain trusted
+account access. The SSH test below exercises the latter mode.
+
+## Shared display over SSH
+
+Build the debug server with `cargo build --locked --offline -p x12-server`
+in a Linux checkout with Python 3. On a second machine with Node.js 24,
+OpenSSH and a verified SSH host key, run the following from this checkout.
+Use an absolute guest checkout path without spaces and a trusted SSH account
+with noninteractive login. SSH options go before the destination.
+
+```sh
+node tests/live_display.mjs /home/dev/X12 dev@guest
+```
+
+The [guest harness](tests/live_display.py) starts one temporary headless
+server and a local Python client. The Node client sends Draft 0.2 frames
+through a separate SSH process to a byte relay on the same Unix socket.
+The test checks overlapping windows, private readback, input routing and
+matching bounds errors. It kills the data tunnel after a resize proposal,
+checks local drawing and input, then reconnects as a fresh session.
+No public X12 TCP port is opened. The test uses synthetic input and a
+trusted SSH account. It does not test the framebuffer demo or application
+authorization. Set X12_TRACE=1 to log expected frame sequences.
+
+## X12 Edit
+
+A [Rust note editor](crates/editor/src/main.rs) supports English and Russian
+input, mouse selection, local copy and paste, undo, redo and persistent saves. See the
+[QEMU guide](tools/qemu/README.md#x12-edit) for build, launch and export.
+
+![X12 Edit after a bilingual input test](docs/editor.png)
+
+## Headless Rust prototype
+
+Use Debian 13 x86-64 with Rust and Cargo 1.85.1, Python 3, GCC, libc
+development headers, procps and coreutils. No external Rust crates,
+graphical session or GPU are required. Run the offline suite from the root.
+
+```sh
+sh tools/check.sh
+```
+
+For individual tests use the following commands.
+
+```sh
+cargo test --locked --offline
+cargo build --locked --offline
+python3 tests/conformance.py
+python3 tests/multiclient.py
+python3 tests/input.py
+python3 tests/isolation.py
+python3 tests/approval.py
+python3 tests/manager.py
+python3 tests/dwm.py
+python3 tests/unmanaged.py
+python3 examples/snapshot.py
+```
+
+The Python client starts the server as a subprocess and checks exact pixel
+values and error replies. The [binary draft](protocol/draft-0.1.md) describes
+the implemented subset. One session owns one offscreen image at a time.
+Present copies the image into any of 16 independent windows. The example
+reads its layers on the 640 x 400 display in tiles and writes target/display.png.
+The interactive QEMU demo uses a separate decorator. The SSH harness
+shares a headless server with a local client. No native TCP listener is included.
+
+![Three overlapping windows rendered in software](docs/display.png)
+
+See [performance measurements and batching](docs/PERFORMANCE.md) for
+local and SSH benchmarks and the Rust and C submission APIs.
+
+## Local clients on Linux
+
+Run `target/debug/x12-server --listen ./x12-session` in a trusted directory.
+The server creates a new private directory and listens on
+`./x12-session/display.sock`. Use a fresh path on each launch. Stopping
+the process leaves the socket and directory behind. The multiclient test
+uses a temporary directory and handles cleanup automatically. Without
+arguments, the server still uses stdin and stdout.
+
+## libX12 for Linux
+
+The [C header](include/x12.h) exposes the Rust client as a static library.
+After the debug build above, compile and run the [C smoke test](tests/client.c)
+from the repository root with GCC.
+
+```sh
+gcc -Wall -Wextra -Werror -Iinclude tests/client.c target/debug/libx12.a -lpthread -ldl -lm -o target/client-test
+python3 tests/client.py
+```
+
+The test starts a temporary Unix server, checks drawing and readback, and
+verifies that the connection survives server errors. For an interactive example,
+see [palette.c](examples/palette.c) and the [QEMU build](tools/qemu/README.md).
+Its art.h is generated at build time. The API and ABI are experimental.
+
+Use x12_connect for Unix sockets or x12_stdio for an application launched
+with dedicated input and output pipes. Keep stdout free of diagnostic text
+in pipe mode. Use one thread per handle. Requests wait for a reply while
+queueing up to 256 intervening events. A full queue or malformed frame
+fails the connection. Close it and reconnect. Positive errors leave it usable.
+Use x12_select_input to subscribe each window before waiting. Without
+an input source x12_next_event can wait indefinitely.
+
+For headless tests, append --input-stdin to the --listen command.
+The server operator can type press 30 40, release or space on separate
+lines. Coordinates are logical display pixels. Only the server stdin
+accepts these commands. Clients receive events over their Unix sockets.
+See [input selection](protocol/draft-0.1.md) for masks and focus rules.
+
+## Source layout
+
+| Path | Contents |
+| --- | --- |
+| crates/client/ | Rust client and C ABI |
+| include/ | Public C header |
+| crates/wire/ | Binary frame codec |
+| crates/server/ | Headless Rust server |
+| tests/ | Independent Python protocol checks |
+| protocol/ | Implemented wire draft |
+| docs/ | Architecture draft and project roadmap |
+| crates/editor/ | Experimental text editor for the QEMU guest |
+| examples/ | Clients, decorator and window manager experiments |
+| tools/ | Offline checks, source packaging and guest build |
+
+
+
+
+See [Interactive QEMU demo](tools/qemu/README.md) for the diskless Linux build and mouse controls.
+
+
+
+
+See [XWM1](protocol/wm.md) for experimental external window policy,
+the docking manager and its failure tests.
