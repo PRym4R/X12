@@ -53,10 +53,16 @@ class Client:
             assert kind == 1, (op, reply)
         return reply
 
-    def event(self, minor, args):
+    def event(self, minor, args, expected_major=1):
         magic, n, kind, major, op, seq, _ = HEADER.unpack(receive(self.sock, 28))
-        assert (magic, n, kind, major, op, seq) == (b"X12\x01", 40, 3, 1, minor, self.seq)
+        assert (magic, n, kind, major, op, seq) == (b"X12\x01", 40, 3, expected_major, minor, self.seq)
         assert struct.unpack(">III", receive(self.sock, 12)) == args
+
+    def text(self, minor, window, text="", anchor=0, cursor=0):
+        body = struct.pack(">III", window, anchor, cursor) + text.encode("utf-8")
+        fields = HEADER.unpack(receive(self.sock, 28))
+        assert fields[:6] == (b"X12\x01", 28+len(body), 3, 4, minor, self.seq), fields
+        assert receive(self.sock, len(body)) == body
 
     def paint(self, color):
         self.call(2, 1, 1, 1)

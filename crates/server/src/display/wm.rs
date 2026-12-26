@@ -29,13 +29,34 @@ pub(crate) struct Policy {
     dragging: bool,
     pub(super) tracking: bool,
     pub(super) corner: Option<(i32, i32)>,
-    outputs: HashMap<u32, SyncSender<Frame>>,
+    pub(super) outputs: HashMap<u32, SyncSender<Frame>>,
+    pub(super) composing: bool,
+    pub(super) russian: bool,
+    pub(crate) scale_watchers: std::collections::HashSet<u32>,
     #[cfg(unix)]
     sockets: HashMap<u32, std::os::unix::net::UnixStream>,
 }
 
 impl Policy {
-    pub(crate) fn feedback(&self, owner: u32, minor: u16, data: Vec<u8>) {
+    pub(super) fn scale_changed(&self, n: u32, d: u32) {
+        for &owner in &self.scale_watchers {
+            if let Some(tx) = self.outputs.get(&owner) {
+                let frame = Frame {
+                    kind: 3,
+                    major: 3,
+                    minor: 1,
+                    seq: 0,
+                    time: 0,
+                    data: [0, n, d].into_iter().flat_map(u32::to_be_bytes).collect(),
+                };
+                if tx.try_send(frame).is_err() {
+                    #[cfg(unix)]
+                    self.shutdown(owner);
+                }
+            }
+        }
+    }
+    pub(crate) fn feedback(&self, owner: u32, minor: u16, data: Vec<u8>) -> bool {
         if let Some(tx) = self.outputs.get(&owner) {
             let frame = Frame {
                 kind: 3,
@@ -48,8 +69,11 @@ impl Policy {
             if tx.try_send(frame).is_err() {
                 #[cfg(unix)]
                 self.shutdown(owner);
+                return false;
             }
+            return true;
         }
+        false
     }
     #[cfg(unix)]
     pub fn attach_socket(
@@ -72,6 +96,7 @@ impl Policy {
     }
     pub(super) fn forget(&mut self, owner: u32, id: Option<u32>) {
         if id.is_none() {
+            self.scale_watchers.remove(&owner);
             self.outputs.remove(&owner);
             #[cfg(unix)]
             self.sockets.remove(&owner);
@@ -80,7 +105,7 @@ impl Policy {
             .focus
             .is_some_and(|(o, w)| o == owner && (id.is_none() || id == Some(w)))
         {
-            self.focus = None;
+            self.set_focus(None);
             self.dragging = false;
             self.tracking = false;
             self.corner = None;
@@ -204,7 +229,7 @@ impl Display {
     }
     pub fn apply_press(&mut self, x: u32, y: u32, hit: Option<Hit>, action: [u32; 3]) {
         self.wm.corner = None;
-        self.wm.focus = None;
+        self.wm.set_focus(None);
         self.wm.dragging = false;
         self.wm.tracking = false;
         let Some(hit) = hit else { return };
@@ -223,7 +248,7 @@ impl Display {
         win.x = left as i32;
         win.y = top as i32;
         if flags & 1 != 0 {
-            self.wm.focus = Some((owner, id));
+            self.wm.set_focus(Some((owner, id)));
         }
         self.wm.dragging = flags & 4 != 0;
         let grip = self.wm.geometry.grip;
@@ -274,11 +299,17 @@ impl Display {
             return;
         }
         let width = (w.w as i32).saturating_add(dx).clamp(
-            self.wm.geometry.minimum.0.min(w.w) as i32,
+            self.wm.geometry.minimum.0.min(w.w).min(self.size.width) as i32,
             self.size.width as i32,
         ) as u32;
         let height = (w.h as i32).saturating_add(dy).clamp(
-            self.wm.geometry.minimum.1.min(w.h).max(w.title) as i32,
+            self.wm
+                .geometry
+                .minimum
+                .1
+                .min(w.h)
+                .max(w.title)
+                .min(self.size.height) as i32,
             self.size.height as i32,
         ) as u32;
         if (width, height) != (w.w, w.h) && self.wm.emit(target, 3, width, height) {
@@ -331,22 +362,26 @@ impl Display {
             .iter()
             .any(|w| w.owner == owner && w.id == id && w.frame.is_some() && w.mask != 0)
         {
-            self.wm.focus = Some((owner, id));
+            self.wm.set_focus(Some((owner, id)));
         }
     }
-    pub fn keyboard(&self, code: u32, state: u32) -> bool {
+    pub fn keyboard(&mut self, code: u32, state: u32, alt: bool) -> bool {
         let Some(target) = self.wm.focus else {
             return false;
         };
-        if !self
+        let Some(win) = self
             .stack
             .iter()
-            .any(|w| (w.owner, w.id) == target && w.mask & 8 != 0)
-        {
+            .find(|w| (w.owner, w.id) == target && !w.chrome.hidden)
+        else {
             return false;
+        };
+        let raw = win.mask & 8 != 0;
+        if raw {
+            self.wm.emit(target, 2, code, state);
         }
-        self.wm.emit(target, 2, code, state);
-        true
+        let text = win.mask & x12_wire::MASK_TEXT != 0 && self.wm.type_key(code, state, alt);
+        raw || text
     }
     pub fn key(&self, code: u32) {
         if let Some(target) = self.wm.focus {
@@ -385,11 +420,11 @@ impl Display {
             win.x = win
                 .x
                 .saturating_add(dx)
-                .clamp(0, (self.size.width - win.w) as i32);
+                .clamp(0, self.size.width.saturating_sub(win.w) as i32);
             win.y = win
                 .y
                 .saturating_add(dy)
-                .clamp(0, (self.size.height - win.h) as i32);
+                .clamp(0, self.size.height.saturating_sub(win.h) as i32);
             return true;
         }
         false

@@ -222,19 +222,15 @@ fn execute(
             }
             let size = session.display.lock().unwrap().native();
             let limit = size.image_limit();
-            if image.is_some()
-                || w > limit
-                || h > limit
-                || w * h > (LIMIT * LIMIT).max(size.width * size.height)
-            {
+            let area = u64::from(w) * u64::from(h);
+            if image.is_some() || w > limit || h > limit || area > size.image_pixels() {
                 return Err(3);
             }
-            *image = Some(Image {
-                id,
-                w,
-                h,
-                pixels: vec![0; (w * h) as usize],
-            });
+            let len = usize::try_from(area).map_err(|_| 3u32)?;
+            let mut pixels = Vec::new();
+            pixels.try_reserve_exact(len).map_err(|_| 3u32)?;
+            pixels.resize(len, 0);
+            *image = Some(Image { id, w, h, pixels });
             Ok(vec![])
         }
         (3, &[id, x, y, w, h, rgb]) => {
@@ -424,16 +420,16 @@ fn serve_transport(
     #[cfg(unix)] socket: Option<&std::os::unix::net::UnixStream>,
 ) -> io::Result<()> {
     let mut output = io::BufWriter::new(output);
-    let size = session.display.lock().unwrap().size;
-    let native = session.display.lock().unwrap().native();
-    let scalable = !session.display.lock().unwrap().decorated;
+    let (native, scalable, kms) = {
+        let d = session.display.lock().unwrap();
+        (d.native(), !d.decorated, port.is_some() && d.kms_feedback)
+    };
     let mut image = None;
-    let kms = port.is_some() && session.display.lock().unwrap().kms_feedback;
     let timeline = Arc::new(Mutex::new(Timeline::new(
         session.id,
         1,
         if kms { 2 } else { 1 },
-        u64::from(native.image_limit()).pow(2) * 4,
+        native.image_pixels() * 4,
     )));
     let mut last = 0;
     let mut negotiated = None;
@@ -471,6 +467,7 @@ fn serve_transport(
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut feedback = None;
+        let mut abort_session = false;
         let result = if last == 0 {
             if (f.major, f.minor) != (0, 0) {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -486,17 +483,25 @@ fn serve_transport(
                     .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
                 let [major, minor, required, optional] =
                     std::array::from_fn(|_| fields.next().unwrap());
-                let supported = shm
-                    | if kms { x12_wire::CAP_KMS_PRESENT } else { 0 }
-                    | x12_wire::CAP_RGB_RECT
-                    | x12_wire::CAP_PIXELS32
-                    | if scalable { x12_wire::CAP_DAMAGE } else { 0 }
-                    | if scalable { x12_wire::CAP_SCALE } else { 0 }
-                    | if port.is_some() {
-                        3 | x12_wire::CAP_EVENT_EXTENSIONS
+                let supported =
+                    shm | if kms {
+                        x12_wire::CAP_KMS_PRESENT | x12_wire::CAP_QUEUE_DEPTH
                     } else {
-                        1 | x12_wire::CAP_HEADLESS_PRESENT
-                    };
+                        0
+                    } | x12_wire::CAP_RGB_RECT
+                        | x12_wire::CAP_PIXELS32
+                        | if scalable { x12_wire::CAP_DAMAGE } else { 0 }
+                        | if scalable { x12_wire::CAP_SCALE } else { 0 }
+                        | if scalable && port.is_some() {
+                            x12_wire::CAP_LIVE_SCALE
+                        } else {
+                            0
+                        }
+                        | if port.is_some() {
+                            3 | x12_wire::CAP_EVENT_EXTENSIONS | x12_wire::CAP_TEXT
+                        } else {
+                            1 | x12_wire::CAP_HEADLESS_PRESENT
+                        };
                 if (major, minor) != (0, 2) {
                     Err(5)
                 } else if required & !supported != 0 {
@@ -504,11 +509,12 @@ fn serve_transport(
                 } else {
                     let enabled = (required | optional) & supported;
                     negotiated = Some(enabled);
-                    let event_limit = if enabled & x12_wire::CAP_EVENT_EXTENSIONS != 0 {
-                        x12_wire::EVENT_LIMIT as u32
-                    } else {
-                        12
-                    };
+                    let event_limit =
+                        if enabled & (x12_wire::CAP_EVENT_EXTENSIONS | x12_wire::CAP_TEXT) != 0 {
+                            x12_wire::EVENT_LIMIT as u32
+                        } else {
+                            12
+                        };
                     Ok(vec![
                         session.id,
                         0,
@@ -525,6 +531,23 @@ fn serve_transport(
             Err(1)
         } else {
             match (negotiated, f.minor) {
+                (bits, x12_wire::SET_QUEUE_DEPTH) => {
+                    let required = x12_wire::CAP_KMS_PRESENT | x12_wire::CAP_QUEUE_DEPTH;
+                    if bits.unwrap_or_default() & required != required {
+                        Err(1)
+                    } else if let Ok(bytes) = f.data.as_slice().try_into() {
+                        let depth = u32::from_be_bytes(bytes).min(4);
+                        if depth == 0 {
+                            Err(2)
+                        } else if timeline.lock().unwrap().set_depth(depth as usize) {
+                            Ok(vec![depth])
+                        } else {
+                            Err(3)
+                        }
+                    } else {
+                        Err(2)
+                    }
+                }
                 (bits, 21..=26) if bits.unwrap_or_default() & x12_wire::CAP_SCALE == 0 => Err(1),
                 (bits, 25..=26) if bits.unwrap_or_default() & x12_wire::CAP_DAMAGE == 0 => Err(1),
                 (Some(bits), x12_wire::UPLOAD32) if bits & x12_wire::CAP_PIXELS32 != 0 => upload32(
@@ -599,10 +622,14 @@ fn serve_transport(
                             display.execute(session.id, present, &args, image.as_ref())?;
                             {
                                 let mut state = timeline.lock().unwrap();
-                                state.submit(key).expect("validated submission");
-                                state
-                                    .notify(Event::BufferRelease(key))
-                                    .expect("snapshot copied");
+                                if state
+                                    .submit(key)
+                                    .and_then(|_| state.notify(Event::BufferRelease(key)))
+                                    .is_err()
+                                {
+                                    abort_session = true;
+                                    return Err(3);
+                                }
                             }
                             // Publish acceptance and release before the compositor
                             // can take this snapshot. Never block under the lock.
@@ -614,11 +641,14 @@ fn serve_transport(
                                 time: 0,
                                 data: vec![],
                             };
-                            if port.as_ref().unwrap().outgoing.try_send(ack).is_err() {
+                            if port.as_ref().unwrap().outgoing.try_send(ack).is_err()
+                                || !display.wm.feedback(session.id, 1, f.data[..12].to_vec())
+                            {
                                 #[cfg(unix)]
                                 display.wm.shutdown(session.id);
+                                abort_session = true;
+                                return Err(3);
                             }
-                            display.wm.feedback(session.id, 1, f.data[..12].to_vec());
                             display.waiting.push(display::Flip {
                                 key,
                                 timeline: timeline.clone(),
@@ -633,11 +663,10 @@ fn serve_transport(
                             image.as_ref(),
                         )?;
                         // No other thread can change this session's timeline.
-                        timeline
-                            .lock()
-                            .unwrap()
-                            .submit(key)
-                            .expect("validated submission");
+                        timeline.lock().unwrap().submit(key).map_err(|_| {
+                            abort_session = true;
+                            3u32
+                        })?;
                         feedback = Some((key, f.data[..12].to_vec()));
                         Ok(reply)
                     })()
@@ -654,6 +683,7 @@ fn serve_transport(
                         .chunks_exact(4)
                         .map(|v| u32::from_be_bytes(v.try_into().unwrap()));
                     let [id, x, y, w, h] = std::array::from_fn(|_| words.next().unwrap());
+                    let size = session.display.lock().unwrap().size;
                     if size.fits(x, y, w, h) {
                         execute(&session, &mut image, 7, &f.data)
                     } else {
@@ -701,8 +731,21 @@ fn serve_transport(
                 (_, x12_wire::RGB_RECT) => Err(1),
                 (Some(bits), 12) if bits & 1 == 0 => Err(1),
                 (Some(bits), 11) if bits & 2 == 0 => Err(1),
-                (Some(_), 11) => {
-                    if f.data.len() != 8 || u32::from_be_bytes(f.data[4..].try_into().unwrap()) > 31
+                (None, 11)
+                    if f.data.len() == 12
+                        && u32::from_be_bytes(f.data[4..8].try_into().unwrap()) > 63 =>
+                {
+                    Err(2)
+                }
+                (Some(bits), 11) => {
+                    let allowed = 31
+                        | if bits & x12_wire::CAP_TEXT != 0 {
+                            x12_wire::MASK_TEXT
+                        } else {
+                            0
+                        };
+                    if f.data.len() != 8
+                        || u32::from_be_bytes(f.data[4..].try_into().unwrap()) & !allowed != 0
                     {
                         Err(2)
                     } else {
@@ -713,6 +756,9 @@ fn serve_transport(
                 _ => execute(&session, &mut image, f.minor, &f.data),
             }
         };
+        if abort_session {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
         if result.is_ok() && negotiated.unwrap_or(0) & x12_wire::CAP_PRESENT != 0 {
             let mut timeline = timeline.lock().unwrap();
             match f.minor {
@@ -720,11 +766,11 @@ fn serve_transport(
                     let im = image.as_ref().unwrap();
                     timeline
                         .register(im.id, u64::from(im.w) * u64::from(im.h) * 4)
-                        .expect("validated image");
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
                 }
                 5 => timeline
                     .destroy(u32::from_be_bytes(f.data[..4].try_into().unwrap()))
-                    .expect("released image"),
+                    .map_err(|_| io::ErrorKind::InvalidData)?,
                 _ => (),
             }
         }
@@ -764,9 +810,23 @@ fn serve_transport(
         f.time = start.elapsed().as_nanos() as u64;
         if let Some(port) = &port {
             if !kms_ack {
-                port.outgoing
-                    .send(f)
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                let watch = f.major == 0
+                    && f.minor == 0
+                    && f.kind == 1
+                    && negotiated.unwrap_or_default() & x12_wire::CAP_LIVE_SCALE != 0;
+                if watch {
+                    // Serialize subscription with the first reply. No event
+                    // may precede Setup or slip between Setup and registration.
+                    let mut display = session.display.lock().unwrap();
+                    port.outgoing
+                        .try_send(f)
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                    display.wm.scale_watchers.insert(session.id);
+                } else {
+                    port.outgoing
+                        .send(f)
+                        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                }
             }
             if changed {
                 if let Some(tx) = &port.layout {
@@ -788,7 +848,7 @@ fn serve_transport(
                         .lock()
                         .unwrap()
                         .notify(event)
-                        .expect("headless feedback order");
+                        .map_err(|_| io::ErrorKind::InvalidData)?;
                     f.minor = minor;
                     f.time = start.elapsed().as_nanos() as u64;
                     f.write(&mut output)?;

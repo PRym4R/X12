@@ -3,6 +3,7 @@ mod controls;
 mod damage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod decor;
+mod text;
 pub(crate) mod wm;
 use x12_wire::{HEADER, MAX};
 
@@ -95,11 +96,17 @@ impl Flip {
         } else {
             Outcome::Dropped
         };
-        self.timeline
+        if self
+            .timeline
             .lock()
             .unwrap()
             .notify(Event::FrameDone(self.key, outcome))
-            .expect("one terminal event");
+            .is_err()
+        {
+            #[cfg(unix)]
+            display.wm.shutdown(self.key.session);
+            return;
+        }
         display
             .wm
             .feedback(self.key.session, if shown { 3 } else { 4 }, self.data);
@@ -122,6 +129,11 @@ impl Default for Size {
 }
 
 impl Size {
+    pub fn image_pixels(self) -> u64 {
+        (u64::from(self.width) * u64::from(self.height))
+            .max(u64::from(super::LIMIT).pow(2))
+            .min(u64::from(u32::MAX))
+    }
     pub fn fits(self, x: u32, y: u32, w: u32, h: u32) -> bool {
         x < self.width
             && y < self.height
@@ -155,8 +167,12 @@ impl Display {
                 (n.parse().map_err(|_| bad())?, d.parse().map_err(|_| bad())?)
             }
         };
+        self.set_output(native, n, d).ok_or_else(bad)
+    }
+
+    fn set_output(&mut self, native: Size, n: u32, d: u32) -> Option<()> {
         if d == 0 || n < d || u64::from(n) > 4 * u64::from(d) {
-            return Err(bad());
+            return None;
         }
         self.output = Some((native, n, d));
         let (x, y) = self.logical_point(native.width - 1, native.height - 1);
@@ -164,7 +180,26 @@ impl Display {
             width: x + 1,
             height: y + 1,
         };
-        Ok(())
+        Some(())
+    }
+
+    pub(crate) fn change_scale(&mut self, ratio: &str) -> Option<()> {
+        let (native, old_n, old_d) = self.output?;
+        let (n, d) = ratio.split_once('/')?;
+        let (n, d) = (n.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
+        if d == 0 || self.decorated {
+            return None;
+        }
+        if u64::from(n) * u64::from(old_d) == u64::from(old_n) * u64::from(d) {
+            return Some(());
+        }
+        self.set_output(native, n, d)?;
+        self.cancel_drag();
+        if self.damage.is_some() {
+            self.track_damage();
+        }
+        self.wm.scale_changed(n, d);
+        Some(())
     }
 
     pub fn native(&self) -> Size {
@@ -397,12 +432,14 @@ impl Display {
                     }
                     win.w = logical.0;
                     win.h = logical.1;
-                    win.x = win
-                        .x
-                        .clamp(1 - win.w as i32, (self.size.width - win.w) as i32);
-                    win.y = win
-                        .y
-                        .clamp(1 - win.h as i32, (self.size.height - win.h) as i32);
+                    win.x = win.x.clamp(
+                        1 - win.w as i32,
+                        self.size.width.saturating_sub(win.w) as i32,
+                    );
+                    win.y = win.y.clamp(
+                        1 - win.h as i32,
+                        self.size.height.saturating_sub(win.h) as i32,
+                    );
                     win.pending = None;
                     win.layout_wait = None;
                     if let Some((x, y)) = win.layout_origin.take() {
@@ -471,7 +508,7 @@ impl Display {
                     .iter_mut()
                     .find(|w| w.owner == owner && w.id == id)
                     .ok_or(4u32)?;
-                if mask > 63 || title > win.h || win.pending.is_some_and(|(_, h)| title > h) {
+                if mask > 127 || title > win.h || win.pending.is_some_and(|(_, h)| title > h) {
                     return Err(2);
                 }
                 if win.chrome.restore.is_some()
@@ -496,6 +533,9 @@ impl Display {
                 }
                 if let Some(d) = &mut self.damage {
                     d.full = true;
+                }
+                if mask & x12_wire::MASK_TEXT == 0 && self.wm.focus == Some((owner, id)) {
+                    self.wm.cancel_text();
                 }
                 win.mask = mask;
                 win.title = title;

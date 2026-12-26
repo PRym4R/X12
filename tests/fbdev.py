@@ -281,6 +281,20 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/fb0", "rb") as fb:
                 if keyboard:
                     chord(30)
                     client.event(2, (1, 30, 1))
+                    with ExitStack() as text_stack:
+                        editor = Client(text_stack, path, features=8192 | 2)
+                        paint(editor, 0x985432)
+                        editor.call(11, 1, 64 | 1)
+                        click(device, 1)
+                        editor.event(1, (1, 37 if hotplug else 35, 32))
+                        chord(56, 40)
+                        editor.text(1, 1, "´", 2, 2)
+                        chord(18)
+                        editor.text(2, 1, "é")
+                        chord(56, 57)
+                        chord(42, 30)
+                        editor.text(2, 1, "Ф")
+                        print("PASS: evdev acute composition and Russian layout")
                     chord(29, 56, 1)
                     assert server.wait(timeout=5) == 0
                     print("PASS: keyboard focus, exclusive grab, Shift, VT switch and exit")

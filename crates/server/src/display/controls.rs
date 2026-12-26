@@ -76,7 +76,7 @@ impl Display {
         let mut w = self.stack.remove(index);
         w.chrome.hidden = false;
         self.cancel_drag();
-        self.wm.focus = Some((w.owner, w.id));
+        self.wm.set_focus(Some((w.owner, w.id)));
         self.stack.push(w);
     }
     pub fn restore_recent(&mut self) -> bool {
@@ -193,11 +193,11 @@ impl Display {
             1 => {
                 w.chrome.hidden = true;
                 if self.wm.focus == Some((owner, id)) {
-                    self.wm.focus = None;
+                    self.wm.set_focus(None);
                 }
             }
             _ => {
-                self.wm.focus = Some((owner, id));
+                self.wm.set_focus(Some((owner, id)));
                 if w.pending.is_none() {
                     let (width, height, action) = match w.chrome.restore {
                         Some(rect) => (rect.2, rect.3, Transition::Restore(rect)),

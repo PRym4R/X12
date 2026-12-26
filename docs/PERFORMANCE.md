@@ -198,3 +198,40 @@ iterator produced XRGB medians of 28.239 / 26.855 ms. The current generic
 loop lets Rust specialize the pixel reader for each transport.
 No consistent winner at smaller sizes. The test excludes source format
 conversion, alpha composition, Present and scanout. Repeat on native hardware.
+
+## Mixed KMS and SSH
+
+Use a disposable VM with the [KMS test prerequisites](../README.md),
+the project in /tmp/t and a KMS-enabled target/debug/x12-server.
+From a separate host with Node.js 22+ and OpenSSH, run
+
+```sh
+node tests/kms_ssh.mjs --disposable-vm /tmp/t root@vm
+```
+
+The arguments after the guest directory go to ssh. Configure key login
+and verify the host key first. One connection controls the VM test,
+the other forwards binary X12 frames to a private Unix socket. The guest
+checks local and remote colors in the same active framebuffer, then the
+host kills the second SSH process. The guest verifies exposure and a new
+local repaint before running the remaining KMS checks.
+
+One run on Windows with Node 24 and a Debian x86-64 QEMU TCG guest,
+bochs-drm 800x600, host port forwarding over loopback. Each client
+presents 100 solid 32x32 images, one outstanding at a time. Times are
+cumulative milliseconds from starting PresentAsync to receiving each
+message on the same client clock. Percentiles use nearest rank.
+
+| Client | Message | p50 | p95 | p99 |
+| --- | --- | ---: | ---: | ---: |
+| Local | Reply | 0.977 | 1.915 | 5.201 |
+| Local | Release | 1.096 | 2.039 | 5.476 |
+| Local | KMS completion | 3.271 | 6.440 | 7.090 |
+| SSH | Reply | 1.863 | 4.536 | 6.495 |
+| SSH | Release | 1.871 | 4.919 | 6.504 |
+| SSH | KMS completion | 4.014 | 7.167 | 7.482 |
+
+The fill command precedes timing. These figures exclude bulk pixel uploads
+and physical monitor latency. Client runtimes differ (Python and Node),
+so the difference cannot be attributed solely to SSH. A 100-frame sample
+gives a coarse tail estimate. The test sets no latency threshold.

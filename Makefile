@@ -4,8 +4,14 @@ DOXYGEN ?= doxygen
 root := $(DESTDIR)$(PREFIX)
 export CARGO_TARGET_DIR := $(CURDIR)/target
 
-.PHONY: all build hello demo test docs install uninstall
+.PHONY: all build hello demo test docs install uninstall sdl2 sdl2-test
 all: hello
+
+sdl2:
+	sh backends/sdl2/build.sh "$(SDL2_ARCHIVE)"
+
+sdl2-test: sdl2
+	python3 tests/sdl2.py
 
 build:
 	cargo build --workspace --release --locked --offline

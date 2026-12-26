@@ -86,6 +86,48 @@ def exercise(n, d, edges):
         c.event(1, (9, 1, 0))
 
 
+def live():
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        directory = Path(tmp) / "session"
+        server = stack.enter_context(subprocess.Popen(
+            [SERVER, "--listen", directory, "--input-stdin"],
+            env=dict(os.environ, X12_OUTPUT_SCALE="1/1"),
+            stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        stack.callback(server.terminate)
+        assert server.stderr.readline().strip() == "Ready"
+        path = directory / "display.sock"
+        c = Client(stack, path, features=4096 | 512 | 2)
+        peer = Client(stack, path, features=512)
+        peer.call(7, 1, 0, 0, 640, 400)
+        c.call(2, 1, 8, 8)
+        c.call(7, 1, 4, 4, 8, 8)
+        c.call(8, 1, 1)
+        c.call(11, 1, 1)
+        c.call(7, 2, 12, 4, 8, 8)
+        c.call(8, 2, 1)
+        c.call(11, 2, 1)
+
+        def command(line, result="Input processed"):
+            server.stdin.write(line + "\n")
+            server.stdin.flush()
+            assert server.stderr.readline().strip() == result
+
+        for bad in ["0/1", "1/0", "5/1", "1/2", "bad"]:
+            command("scale " + bad, "Invalid scale")
+        command("scale 2/2")
+        assert c.call(21) == (640, 400, 1, 1)
+        for n, d in [(5,4), (3,2), (2,1), (1,1)]:
+            command(f"scale {n}/{d}")
+            c.event(1, (0, n, d), 3)
+            assert peer.call(21) == (640, 400, n, d)
+            for x, window, offset in [(12*n//d-1, 1, 7), (12*n//d, 2, 0)]:
+                command(f"press {x} {4*n//d}")
+                c.event(1, (window, offset, 0))
+                command("release")
+        print("PASS: live scale events, invalid ratios, legacy client and pointer boundaries")
+
+
+live()
 exercise(5, 4, [0, 1, 3, 4, 5])
 exercise(3, 2, [0, 2, 3, 5, 6])
 print("PASS: independent buffer/output scales, tile seams, hit tests and private readback")

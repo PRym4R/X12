@@ -113,6 +113,28 @@ pub fn render(
             shared.lock().unwrap().kms_feedback = true;
         }
         shared.lock().unwrap().track_damage();
+        if std::env::var("X12_SCALE_STDIN").as_deref() == Ok("1") {
+            use std::io::{BufRead, IsTerminal};
+            if std::io::stdin().is_terminal() {
+                return Err(std::io::Error::other(
+                    "X12_SCALE_STDIN requires redirected input",
+                ));
+            }
+            let state = shared.clone();
+            let repaint = tx.clone();
+            std::thread::spawn(move || {
+                for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    let Some(ratio) = line.strip_prefix("scale ") else {
+                        continue;
+                    };
+                    if state.lock().unwrap().change_scale(ratio.trim()).is_none() {
+                        eprintln!("Invalid scale");
+                    } else if repaint.send((u16::MAX, 0, 0)).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
         super::local::graphical(path, shared.clone(), start, tx.clone(), Default::default())?;
     } else if !editor {
         let (signals, waits): (std::collections::VecDeque<_>, Vec<_>) =
@@ -338,6 +360,7 @@ pub fn render(
                 super::evdev::read(mouse.as_mut(), keyboard.as_mut(), &mut events)?
             {
                 if lost_keys {
+                    shared.lock().unwrap().wm.cancel_text();
                     keyboard = None;
                     keys_device = None;
                     modifiers = 0;
@@ -380,6 +403,7 @@ pub fn render(
                         continue;
                     }
                     drop(keyboard.take());
+                    shared.lock().unwrap().wm.cancel_text();
                     modifiers = 0;
                     if mouse.take().is_some() {
                         shared.lock().unwrap().cancel_drag();
@@ -441,7 +465,7 @@ pub fn render(
                         | if modifiers & 3 != 0 { 2 } else { 0 }
                         | if modifiers & 12 != 0 { 4 } else { 0 }
                         | if v == 2 { 8 } else { 0 };
-                    if display.keyboard(code as u32, state) {
+                    if display.keyboard(code as u32, state, modifiers & 48 != 0) {
                         continue;
                     }
                 }

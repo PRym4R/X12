@@ -64,3 +64,37 @@ installation exists. Packaging example: `make install PREFIX=/usr DESTDIR="$PWD/
 Use the same arguments to uninstall. Only the server, x12-info, static library,
 header and pkg-config file are installed. Run `make test` for the offline
 suite and `sh tests/install.sh` for a staged installation check.
+
+## Integer-density surfaces
+
+Negotiate `X12_CAP_SCALE` and request `X12_CAP_LIVE_SCALE` for notifications.
+After creating a window, query `x12_get_output` and pass its last two
+words to this redraw function. Keep the same image ID across redraws.
+
+```c
+#include "x12.h"
+
+int redraw(X12 *c, uint32_t window, uint32_t w, uint32_t h,
+           uint32_t num, uint32_t den) {
+    X12Surface s;
+    int rc = x12_prepare_surface(c, 1, w, h, num, den, &s);
+    if (rc) return rc;
+    rc = x12_fill(c, s.image, 0, 0, s.pixel_width, s.pixel_height, 0x24557a);
+    if (rc) return rc;
+    return x12_present_surface(c, window, &s);
+}
+```
+
+On `X12_RESIZE`, update logical width and height from event fields a and b.
+On `X12_OUTPUT_SCALE_CHANGED`, update the numerator and denominator instead.
+Redraw after either event. Pointer events already use logical coordinates.
+At 125%, a 40×40 window covers 50×50 output pixels and normally uses
+an 80×80 backing image. The helper chooses 1x at unity and prefers 2x
+above unity, falling back to 1x at resource limits. Use `x12_present_scaled`
+directly for a custom ratio.
+
+Rust exposes the same operations as `Client::prepare_surface` and
+`Client::present_surface`. These calls are synchronous. Drain batch replies
+first. The connection supports one image at a time. Reallocation drops
+the previous image before allocating its replacement, so a failed allocation
+can leave no image. The previous window snapshot remains on screen.

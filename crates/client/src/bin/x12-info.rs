@@ -28,7 +28,10 @@ fn main() -> Result<(), String> {
         (x12_wire::CAP_KMS_PRESENT, "KMS PresentAsync"),
         (x12_wire::CAP_PIXELS32, "32-bit pixels"),
         (x12_wire::CAP_SCALE, "Surface scaling"),
+        (x12_wire::CAP_LIVE_SCALE, "Output scale events"),
+        (x12_wire::CAP_TEXT, "UTF-8 text input"),
         (x12_wire::CAP_DAMAGE, "Buffer damage"),
+        (x12_wire::CAP_QUEUE_DEPTH, "KMS queue depth"),
     ];
     let optional = features.iter().fold(0, |bits, (bit, _)| bits | bit);
     let mut client = x12::Client::open_unix(stream, Some((0, optional)))

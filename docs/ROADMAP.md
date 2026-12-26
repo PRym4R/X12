@@ -13,7 +13,7 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 - [x] Reusable RGB upload slot with synchronous release. See the
   [measurements](PERFORMANCE.md) and [wire draft](../protocol/draft-0.2.md).
 
-### 2. Buffer ownership and asynchronous presentation (current)
+### 2. Buffer ownership and asynchronous presentation
 
 - [x] Write a [transport-independent state machine](../protocol/presentation.md) and executable
   traces. Identify a submission by session, surface, buffer ID and frame
@@ -28,7 +28,7 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
   For each accepted submission on a live connection require exactly one
   of each notification, in either order. Reject busy buffer reuse and
   duplicate serials. A rejected request transfers no ownership.
-- [ ] Negotiate variable queue depths beyond the fixed KMS limit of two.
+- [x] Negotiate KMS queue depths of one to four (default two).
   Verify that a stalled reader cannot stall a second session. Define
   headless completion separately from physical display feedback.
 - [x] Define [XRGB8888 and ARGB8888](../protocol/draft-0.2.md#32-bit-uploads-core-18-19-and-20)
@@ -43,30 +43,39 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 - [x] Advertise one output scale and atomically commit buffer scale per frame.
   [Input tests](../tests/scale.py) and [KMS scanout](../tests/kms.py)
   cover a 320x200 logical surface backed by 640x400 pixels.
-- [ ] Support live scale changes and output migration without changing
-  logical hit targets.
+- [x] Support live scale changes on one output. Test adjacent logical
+  hit targets, legacy snapshots, adaptive redraw and damage after a switch.
+- [ ] Support output migration without changing logical hit targets.
 - [x] Track [buffer damage](../protocol/draft-0.2.md#buffer-damage-core-25-and-26)
   as bounded half-open rectangles in buffer pixels on scaled outputs.
   Round transformed bounds outward, clip to output and compare against
   full repaint. Test negative origins, scale changes and a dropped frame
   followed by partial damage. Require full refresh on an unknown baseline.
-- [ ] Replay the same submission traces on local shared memory and a
+- [x] [Replay the same submission traces](../tests/transport.py) on local shared memory and a
   delayed byte stream without descriptor passing. Compare pixels, errors,
   serials and ownership invariants. Split writes, delay replies and
   disconnect during upload. Check cleanup and progress of a local peer.
-- [ ] Run simultaneous local and SSH clients on a visible display.
+- [x] Run simultaneous local and SSH clients on a visible display.
   Measure p50/p95/p99 separately for submission, release and completion.
+  See the [KMS and SSH test](PERFORMANCE.md#mixed-kms-and-ssh).
 
-### 3. Existing applications and input
+### 3. Existing applications and input (current)
 
-- [ ] Implement 1x/2x surface scaling in the client library before SDL.
-  Test resize, pointer mapping and output transitions.
-- [ ] Separate physical keys from focused UTF-8 text input. Define preedit
+- [x] Implement 1x/2x surface scaling in the Rust and C clients before SDL.
+  [Exercise](../tests/client.c) resize, logical clicks, density changes
+  on a single output and fallback at image limits. Multi-output migration
+  remains open in stage 2.
+- [x] Separate physical keys from focused UTF-8 text input. Define preedit
   updates, selection offsets, commit and cancellation before exposing
   the API. Test dead keys, multibyte text and focus loss without leaking
-  a pending composition into the next application.
-- [ ] Run an existing SDL application without edits to its source. Test
-  display, keyboard, pointer, text input, resize and shutdown.
+  a pending composition into the next application. The reference provider
+  supports English, Russian and acute accents. See [text events](../protocol/draft-0.2.md#focused-text-input).
+- [x] Run the upstream SDL 2.32.4 testdrawchessboard source unchanged on
+  [X12](SDL2.md). Check all 64 squares on fbdev, focus and Escape.
+  A second SDL-only probe checks UTF-8 input, pointer coordinates, resize,
+  backing density changes and shutdown. Both use a private static SDL build.
+- [ ] Extend SDL input with real button and key releases and hover motion.
+  Support more than one window per process.
 - [ ] Add UTF-8 clipboard transfers and a packaged Linux installation test.
 
 ### 4a. GPU buffer transport
@@ -166,8 +175,8 @@ A checked subtask only covers the named behavior.
 
 The first release targets independent handoff. Checkmarks describe tested
 behavior in the prototype. The 0.1.0 GUI demo and socket listener were separate.
-The [source preview](../RELEASE.md) is prepared for handoff. External
-publication and verification on a second Linux installation remain pending.
+The [source preview](../RELEASE.md) is published on GitHub.
+Verification on a second Linux installation remains pending.
 
 - [x] 0. Establish the tested foundation
   - [x] Write the [wire draft](../protocol/draft-0.1.md), implement the codec and document offline builds.

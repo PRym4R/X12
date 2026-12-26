@@ -3,7 +3,12 @@ CONTRIBUTING.md
 .github/workflows/linux.yml
 Doxyfile
 Makefile
+backends/sdl2/build.sh
+backends/sdl2/SDL_x12video.c
+tests/sdl2.py
+tests/sdl2_events.c
 docs/QUICKSTART.md
+docs/SDL2.md
 examples/hello.c
 tests/install.sh
 tools/demo.py
@@ -15,6 +20,7 @@ crates/client/src/batch.rs
 crates/client/src/bin/x12-info.rs
 crates/client/src/ffi.rs
 crates/client/src/lib.rs
+crates/client/src/surface.rs
 crates/client/src/unix.rs
 crates/editor/Cargo.toml
 crates/editor/src/buffer.rs
@@ -28,6 +34,7 @@ crates/server/src/demo.rs
 crates/server/src/display.rs
 crates/server/src/display/controls.rs
 crates/server/src/display/damage.rs
+crates/server/src/display/text.rs
 crates/server/src/display/decor.rs
 crates/server/src/display/wm.rs
 crates/server/src/fbdev.rs
@@ -79,12 +86,14 @@ tests/client.c
 tests/client.py
 tests/shm.py
 tests/scale.py
+tests/transport.py
 tests/conformance.py
 tests/dwm.py
 tests/fbdev.py
 tests/input.py
 tests/info.py
 tests/kms.py
+tests/kms_ssh.mjs
 tests/isolation.py
 tests/live_display.mjs
 tests/live_display.py

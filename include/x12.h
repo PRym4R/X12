@@ -16,7 +16,21 @@ extern "C" {
 /* Draft 0.1. Use each connection from one thread at a time.
  * Constructors return NULL on failure. Close the handle once. */
 typedef struct X12 X12;
+/** Require INPUT and TEXT and subscribe to MASK_TEXT on a focused window. */
+enum { X12_CAP_TEXT=8192, X12_MASK_TEXT=64 };
+/** Preedit a/b are UTF-8 byte offsets of anchor/cursor. Commit ends preedit. */
+enum { X12_TEXT_PREEDIT=11, X12_TEXT_COMMIT=12, X12_TEXT_CANCEL=13 };
+/** Borrow the latest delivered event's UTF-8 bytes until the next successful
+ * event delivery or close. No NUL terminator. Length zero for cancel and
+ * unrelated events. Returns NULL for invalid arguments. */
+const uint8_t *x12_event_text(const X12 *, size_t *length);
 enum { X12_CAP_SCALE=512 };
+/** Opt into output scale changes. Event window=0, a=numerator, b=denominator. */
+enum { X12_CAP_LIVE_SCALE=4096, X12_OUTPUT_SCALE_CHANGED=10 };
+enum { X12_CAP_QUEUE_DEPTH=2048 };
+/** Requires KMS presentation and QUEUE_DEPTH. Request a positive limit while
+ * idle. On success, granted receives the actual session limit. */
+int x12_set_queue_depth(X12 *, uint32_t requested, uint32_t *granted);
 enum { X12_CAP_DAMAGE=1024, X12_MAX_RECTS=64 };
 typedef struct { int32_t x, y; uint32_t width, height; } X12DamageRect;
 /** Require SCALE and DAMAGE. Pass 1..64 buffer-space rectangles. NULL cookie
@@ -27,6 +41,17 @@ int x12_present_damage(X12 *, uint32_t window, uint32_t image, uint32_t logical_
                        const X12DamageRect *rects, size_t count, const uint32_t *cookie);
 /** Physical width, height, preferred scale numerator and denominator. */
 int x12_get_output(X12 *, uint32_t out[4]);
+/** Window dimensions are logical. Draw using pixel_width and pixel_height. */
+typedef struct { uint32_t image, width, height, scale, pixel_width, pixel_height; } X12Surface;
+/** Requires SCALE. Pass the output ratio from GetOutput or a scale event.
+ * Reuse the same image ID on resize. Drain batch replies first. Selects 1x
+ * at unity and prefers 2x above unity, with a 1x fallback on resource limits.
+ * Reallocation discards image contents even if a replacement fails. The
+ * previous window snapshot survives. Writes out only on success. */
+int x12_prepare_surface(X12 *, uint32_t image, uint32_t width, uint32_t height,
+                        uint32_t num, uint32_t den, X12Surface *out);
+/** Present after fully redrawing the prepared image. */
+int x12_present_surface(X12 *, uint32_t window, const X12Surface *surface);
 /** Commit a scaled buffer with logical width and height. Requires X12_CAP_SCALE. */
 int x12_present_scaled(X12 *, uint32_t window, uint32_t image, uint32_t width,
                        uint32_t height, uint32_t numerator, uint32_t denominator);
@@ -75,7 +100,9 @@ int x12_sync(X12 *);
  * one slot. A transport failure invalidates the connection. */
 enum { X12_BUSY=-2, X12_AGAIN=-3, X12_BATCH_LIMIT=64 };
 /* Borrowed Unix descriptor for polling only. Never close it or change flags.
- * Retry the same try_* call after X12_AGAIN. */
+ * Retry the same try_* call after X12_AGAIN. A stalled synchronous
+ * request that encounters WouldBlock invalidates the connection.
+ * Reconnect before issuing another request. */
 /** Borrow the Unix descriptor for polling. Do not change flags or close it. */
 int x12_poll_fd(X12 *);
 /** Advance queued writes. Retry after writable readiness on X12_AGAIN. */
@@ -96,7 +123,7 @@ int x12_queue_fill(X12 *, uint32_t image, uint32_t x, uint32_t y,
 int x12_queue_present(X12 *, uint32_t window, uint32_t image);
 /** Requires X12_CAP_HEADLESS_PRESENT or X12_CAP_KMS_PRESENT. Drain batch replies, then two events per
  * success via x12_next_event. Both carry window, a=image and b=cookie.
- * Use distinct cookies until completion. KMS allows two pending frames.
+ * Use distinct cookies until completion. KMS defaults to two pending frames.
  * Only X12_FRAME_PRESENTED confirms a completed KMS flip. */
 int x12_queue_present_async(X12 *, uint32_t window, uint32_t image, uint32_t cookie);
 /** Queue an ordering barrier. */

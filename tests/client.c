@@ -10,8 +10,92 @@ static void wait_ready(X12 *c, short events) {
     assert(fd.revents & events);
 }
 
+static void surface_test(const char *path) {
+    uint32_t bits, output[4], pixel;
+    X12 *c = x12_connect_v02(path, X12_CAP_INPUT | X12_CAP_SCALE | X12_CAP_LIVE_SCALE, 0, &bits);
+    assert(c && !x12_get_output(c, output));
+    X12Surface s;
+    assert(!x12_prepare_surface(c, 1, 600, 20, 2, 1, &s));
+    assert(s.scale == 1 && s.pixel_width == 600);
+    assert(!x12_create_window_at(c, 7, 0, 0, 40, 40));
+    assert(!x12_subscribe(c, 7, X12_MASK_CLICK | X12_MASK_RESIZE));
+    assert(!x12_prepare_surface(c, 1, 40, 40, output[2], output[3], &s));
+    assert(s.scale == 1 && s.width == 40 && s.height == 40);
+    assert(!x12_fill(c, 1, 0, 0, 40, 40, 0x112233));
+    assert(!x12_prepare_surface(c, 1, 40, 40, 1, 1, &s));
+    assert(!x12_read_pixel(c, 1, 0, 0, &pixel) && pixel == 0x112233);
+    assert(x12_prepare_surface(c, 2, 40, 40, 1, 1, &s) == 3);
+    assert(x12_prepare_surface(c, 1, 40, 40, 1, 0, &s) == 2);
+    assert(!x12_present_surface(c, 7, &s));
+    X12Surface old = s;
+    X12Event e;
+    puts("ready");
+    fflush(stdout);
+    assert(!x12_next_event(c, &e) && e.type == X12_OUTPUT_SCALE_CHANGED && e.a == 5 && e.b == 4);
+    assert(!x12_prepare_surface(c, 1, 40, 40, e.a, e.b, &s));
+    assert(s.scale == 2 && s.pixel_width == 80 && s.pixel_height == 80);
+    assert(x12_present_surface(c, 7, &old) == 4);
+    assert(!x12_read_output_pixel(c, 49, 49, &pixel) && pixel == 0x112233);
+    assert(!x12_fill(c, 1, 0, 0, 80, 80, 0x445566));
+    assert(!x12_present_surface(c, 7, &s));
+    puts("scaled");
+    fflush(stdout);
+    assert(!x12_next_event(c, &e) && e.type == X12_CLICK && e.window == 7 && e.a == 39 && e.b == 0);
+    assert(!x12_next_event(c, &e) && e.type == X12_RESIZE && e.a == 72 && e.b == 60);
+    assert(!x12_prepare_surface(c, 1, e.a, e.b, 5, 4, &s));
+    assert(s.pixel_width == 144 && s.pixel_height == 120);
+    assert(!x12_fill(c, 1, 0, 0, 144, 120, 0x778899));
+    assert(!x12_present_surface(c, 7, &s));
+    assert(!x12_read_output_pixel(c, 89, 74, &pixel) && pixel == 0x778899);
+    assert(!x12_read_output_pixel(c, 90, 74, &pixel) && pixel == 0);
+    puts("resized");
+    fflush(stdout);
+    assert(!x12_next_event(c, &e) && e.type == X12_OUTPUT_SCALE_CHANGED);
+    assert(!x12_prepare_surface(c, 1, s.width, s.height, e.a, e.b, &s));
+    assert(s.scale == 1 && s.pixel_width == 72 && s.pixel_height == 60);
+    assert(!x12_fill(c, 1, 0, 0, 72, 60, 0xabcdef));
+    assert(!x12_present_surface(c, 7, &s));
+    assert(!x12_read_output_pixel(c, 71, 59, &pixel) && pixel == 0xabcdef);
+    x12_close(c);
+}
+
+static void text_test(const char *path) {
+    uint32_t bits;
+    X12 *c = x12_connect_v02(path, X12_CAP_INPUT | X12_CAP_TEXT, 0, &bits);
+    assert(c && !x12_create_window_at(c, 7, 0, 0, 32, 32));
+    assert(!x12_create_image(c, 1, 32, 32));
+    assert(!x12_present(c, 7, 1));
+    assert(!x12_subscribe(c, 7, X12_MASK_TEXT));
+    puts("text-ready");
+    fflush(stdout);
+    X12Event e;
+    size_t length;
+    assert(!x12_next_event(c, &e) && e.type == X12_TEXT_PREEDIT && e.window == 7);
+    assert(!x12_next_event(c, &e) && e.type == X12_TEXT_COMMIT && e.window == 7);
+    const uint8_t *p = x12_event_text(c, &length);
+    assert(length == 2 && !memcmp(p, "\xc3\xa9", 2));
+    assert(!x12_next_event(c, &e) && e.type == X12_TEXT_PREEDIT && e.a == 2 && e.b == 2);
+    p = x12_event_text(c, &length);
+    assert(length == 2 && !memcmp(p, "\xc2\xb4", 2));
+    /* Cancellation arrives before the unsubscribe reply and must stay queued. */
+    assert(!x12_subscribe(c, 7, 0));
+    assert(!memcmp(p, "\xc2\xb4", 2));
+    assert(!x12_next_event(c, &e) && e.type == X12_TEXT_CANCEL);
+    x12_event_text(c, &length);
+    assert(length == 0);
+    x12_close(c);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 || argc == 3);
+    if (argc == 3 && strcmp(argv[2], "text") == 0) {
+        text_test(argv[1]);
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[2], "surface") == 0) {
+        surface_test(argv[1]);
+        return 0;
+    }
     if (argc == 3 && strcmp(argv[2], "capture") == 0) {
         uint32_t flags;
         X12 *client = x12_connect_v02(argv[1], X12_CAP_PIXELS32, 0, &flags);

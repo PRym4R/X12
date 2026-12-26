@@ -1,4 +1,4 @@
-use super::{io, Client, Event};
+use super::{io, Client, Event, Surface};
 use std::{
     ffi::{c_char, CStr},
     ptr,
@@ -6,6 +6,40 @@ use std::{
 
 fn handle(result: Result<Client, i32>) -> *mut Client {
     result.map_or(ptr::null_mut(), |c| Box::into_raw(Box::new(c)))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_prepare_surface(
+    c: *mut Client,
+    image: u32,
+    width: u32,
+    height: u32,
+    num: u32,
+    den: u32,
+    out: *mut Surface,
+) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).prepare_surface(image, width, height, num, den) {
+        Ok(s) => {
+            out.write(s);
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_present_surface(
+    c: *mut Client,
+    window: u32,
+    s: *const Surface,
+) -> i32 {
+    if c.is_null() || s.is_null() {
+        return -1;
+    }
+    (*c).present_surface(window, *s).err().unwrap_or(0)
 }
 
 #[no_mangle]
@@ -134,6 +168,16 @@ pub unsafe extern "C" fn x12_read_pixel(
         Err(e) => e,
     }
 }
+#[no_mangle]
+pub unsafe extern "C" fn x12_event_text(c: *const Client, length: *mut usize) -> *const u8 {
+    if c.is_null() || length.is_null() {
+        return ptr::null();
+    }
+    let text = (*c).event_text();
+    length.write(text.len());
+    text.as_ptr()
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn x12_next_event(c: *mut Client, out: *mut Event) -> i32 {
     if c.is_null() || out.is_null() {
@@ -269,6 +313,19 @@ batch_op!(
     num,
     den
 );
+#[no_mangle]
+pub unsafe extern "C" fn x12_set_queue_depth(c: *mut Client, requested: u32, out: *mut u32) -> i32 {
+    if c.is_null() || out.is_null() {
+        return -1;
+    }
+    match (*c).set_queue_depth(requested) {
+        Ok(depth) => {
+            out.write(depth);
+            0
+        }
+        Err(e) => e,
+    }
+}
 #[no_mangle]
 pub unsafe extern "C" fn x12_get_output(c: *mut Client, out: *mut [u32; 4]) -> i32 {
     if c.is_null() || out.is_null() {

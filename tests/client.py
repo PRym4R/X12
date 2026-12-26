@@ -3,6 +3,8 @@ import subprocess
 import tempfile
 import time
 import argparse
+import select
+import os
 import socket
 import struct
 from socket_client import HEADER, receive
@@ -26,6 +28,43 @@ with tempfile.TemporaryDirectory() as tmp:
         server.wait(timeout=5)
 
 if not legacy:
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = pathlib.Path(tmp) / "live"
+        server = subprocess.Popen(["target/debug/x12-server", "--listen", directory, "--input-stdin"],
+                                  env=dict(os.environ, X12_OUTPUT_SCALE="1/1"),
+                                  stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert server.stderr.readline().strip() == "Ready"
+            with subprocess.Popen(["target/client-test", directory / "display.sock", "surface"],
+                                  stdout=subprocess.PIPE, text=True) as client:
+                try:
+                    for label, commands in [("ready", "scale 5/4"), ("scaled", "press 49 0\nrelease\ngrow"),
+                                            ("resized", "scale 1/1")]:
+                        assert select.select([client.stdout], [], [], 10)[0], label
+                        assert client.stdout.readline().strip() == label, label
+                        server.stdin.write(commands + "\n")
+                        server.stdin.flush()
+                    assert client.wait(timeout=10) == 0
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+            with subprocess.Popen(["target/client-test", directory / "display.sock", "text"],
+                                  stdout=subprocess.PIPE, text=True) as client:
+                try:
+                    assert select.select([client.stdout], [], [], 10)[0]
+                    assert client.stdout.readline().strip() == "text-ready"
+                    server.stdin.write("press 8 8\nkey 40 17\nkey 18 1\nkey 40 17\n")
+                    server.stdin.flush()
+                    assert client.wait(timeout=10) == 0
+                finally:
+                    if client.poll() is None:
+                        client.kill()
+            print("PASS: C UTF-8 text, borrowed bytes and queued cancellation")
+        finally:
+            server.terminate()
+            server.wait(timeout=5)
+    print("PASS: C surfaces, 1x/2x, resize, logical click and image limit fallback")
+
     # Inspect C encoder bytes directly without running the X12 decoder.
     with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
         path = tmp + "/capture"

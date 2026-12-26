@@ -12,7 +12,8 @@ Run `cargo test --offline --locked -p x12-wire presentation::`.
 Keep one timeline per live connection. Configure maximum registered
 buffers, total storage bytes and outstanding submissions separately.
 The headless profile fixes these at one image, the existing image storage
-limit and one active submission. KMS permits two pending submissions
+limit and one active submission. KMS defaults to two pending submissions
+and supports a per-session limit of one to four via SetQueueDepth,
 with independent snapshots of the same image. Register a nonzero
 session-local buffer ID with its checked, nonzero storage length including
 stride padding. The adapter must validate layout, backing storage, byte

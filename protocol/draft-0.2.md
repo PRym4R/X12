@@ -31,6 +31,10 @@ Bit value 256 enables 32-bit uploads independently of RGB24. Combine it
 with 32 to use the same reusable storage slot for both pixel widths.
 Bit value 512 enables single-output scaling on standalone servers.
 Bit value 1024 enables buffer damage together with bit 512.
+Bit value 2048 enables SetQueueDepth together with KMS presentation (128).
+Bit value 4096 subscribes to single-output scale events on event-capable
+sessions. Negotiate bit 512 as well for GetOutput and scaled presentation.
+Bit value 8192 enables UTF-8 text events when input (2) is also enabled.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -44,7 +48,7 @@ A successful reply contains eight u32 words in order.
 | 3 | Frame ceiling including header | 65536 |
 | 4 | Maximum image side | max(1024, display width, display height) |
 | 5 | Maximum live images | 1 |
-| 6 | Maximum event payload in bytes | 256 with bit 4, otherwise 12 |
+| 6 | Maximum event payload in bytes | 256 with bit 4 or 8192, otherwise 12 |
 | 7 | Enabled features | Negotiated mask |
 
 The limits are advertised server constants. Version matching is exact.
@@ -83,16 +87,43 @@ creation. See tests/conformance.py, tests/input.py and tests/client.c.
 ## SelectInput (core 11)
 
 Send window ID and event mask (two u32 words). Bits 0 through 4 keep
-their Draft 0.1 meanings. Zero unsubscribes. Extra words or higher bits
-return error 2. There is no title region or controls flag in this request.
-The current server emits 12-byte events in both modes.
+their Draft 0.1 meanings. Mask value 64 requests focused text input and
+requires feature 8192. Zero unsubscribes. Extra words, mask value 32 and
+unknown mask bits return error 2. There is no title region or controls flag.
+
+## Focused text input
+
+Negotiate 2 and 8192 and select mask 64 on each text window. Mask 8
+independently requests physical keyboard events. With both masks, a
+physical event precedes any text it produces. A key need not produce
+text. Insert text only from commits. Never infer it from a key code.
+
+Text events have kind 3, major 4 and the last reply sequence. The payload
+starts with three big-endian u32 words (window, anchor, cursor). The rest
+is valid UTF-8 with no padding or terminator. The frame length determines
+the byte count. The current limit is 244 text bytes per event. Unknown
+minors, invalid UTF-8, invalid offsets and excess length are protocol errors.
+
+| Minor | Client kind | Meaning |
+| --- | --- | --- |
+| 1 | 11 Preedit | Replace the whole provisional string with nonempty text. Anchor and cursor are UTF-8 byte offsets on code point boundaries, including the end. Either direction is valid. |
+| 2 | 12 Commit | Insert nonempty text once and clear any preedit. Both offsets are zero. |
+| 3 | 13 Cancel | Discard preedit without insertion. Empty text and zero offsets. |
+
+Preedit belongs to the focused session and window. Cancel it on focus
+loss, text deselection, window destruction, keyboard loss or VT release.
+The provider also cancels on a new pointer press or layout switch.
+Disconnect discards composition. A new target never inherits it.
+Clients must discard preedit locally on disconnect. No IME service or
+surrounding-text protocol is implied by these events.
 
 ## Event evolution
 
 Input events require an established session with bit 2 enabled, kind 3,
 major 1 and the sequence of the last reply or error. Check the header,
 sequence and negotiated payload ceiling before skipping any event.
-Without bit 4, only minors 1 through 5 with exactly 12 bytes are valid.
+Without bit 4, only minors 1 through 5 with exactly 12 bytes are valid
+for major 1, even if text input raises the event ceiling.
 
 With bit 4, the negotiated ceiling can range from 12 to 256 bytes.
 Minors 1 through 5 retain the first three big-endian words (window, a, b).
@@ -237,11 +268,22 @@ physical scanout timestamp or independent rendering worker in this profile.
 This ordering allows pipelining image edits after a submission on the
 same stream. Input subscriptions are unnecessary.
 
-With bit 128 the server admits at most two incomplete submissions per
+With bit 128 the default limit is two incomplete submissions per
 connection, including work already sampled for a flip. At capacity it
 returns error 3 without changing the scene or emitting events. Wait for
 a terminal event before retrying with a new sequence. Admission checks
 capacity before replacing older frames. Sync is not a presentation fence.
+
+SetQueueDepth (core 27) requires both 128 and 2048. Send one positive
+u32 requested depth. The reply contains one u32 granted depth between
+one and the request, inclusive. This implementation caps the grant at
+four. The limit is shared by all windows on this connection and counts
+accepted asynchronous submissions awaiting terminal feedback, independent
+of physical framebuffer count. Error 1 means missing features, 2 means
+zero or malformed input, and 3 means submissions are still pending.
+Failure preserves the previous limit and every accepted frame. Drain
+terminal feedback before changing depth. Headless completion remains
+snapshot completion with no KMS queue or display timing guarantee.
 
 An accepted KMS request gets an empty success reply and minor 1 release
 after the software snapshot. Exactly one terminal event follows on a
@@ -290,6 +332,23 @@ including the last partially covered logical pixel. Image limits continue
 to use the native mode. Window geometry, resize events and pointer events
 are logical. Trusted pointer input is physical. Legacy Present supplies
 one buffer pixel per logical pixel. Its dimensions remain unchanged.
+
+With bit 4096, Setup success precedes all OutputScaleChanged events
+(kind 3, major 3, minor 1). The three u32 words are reserved zero,
+numerator and denominator. The event header uses the latest reply
+sequence. Query GetOutput after Setup for the initial value. Equivalent
+ratios and rejected operator commands generate no events. Slow consumers
+are disconnected on event queue overflow. Clients without this bit
+receive no output events.
+
+The server atomically updates logical dimensions and input mapping,
+cancels active drags and invalidates the entire output damage cache.
+Windows retain their logical positions, sizes and source snapshots.
+Clipping applies to the new viewport. A client may replace its buffer
+at the new density or keep presenting at its previous density. The
+notification reports configuration, not completion of a physical flip.
+Use presentation feedback for submitted frames. A subsequent GetOutput
+can already reflect a newer configuration.
 
 Scaled presentation atomically validates the current or pending logical
 window size and requires each buffer dimension to equal ceil(logical size
@@ -345,6 +404,19 @@ The Rust present_damage method takes an optional cookie. C callers pass
 NULL for synchronous submission or a cookie pointer for queued submission.
 Upload changed pixels separately before presenting. A damage list does
 not reduce the bytes of a preceding full-image upload.
+
+## Transport ordering and disconnects
+
+Each connection carries an ordered byte stream. Request sequence numbers
+must strictly increase. A duplicate or decreasing sequence ends the session.
+Presentation cookies do not provide deduplication. A receiver must assemble
+the complete request before applying it and validate the 64-rectangle limit
+before changing presentation state. Fragment boundaries have no semantics.
+
+If the connection breaks after submission but before acknowledgement, the
+client cannot infer whether the server accepted the request. Do not replay
+individual requests automatically. Start a fresh session, recreate resources
+and submit a complete image before sending incremental damage.
 
 ## Migration and checks
 

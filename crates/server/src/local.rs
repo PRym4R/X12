@@ -228,6 +228,12 @@ fn accept(
                         );
                         continue;
                     }
+                    ["scale", ratio] => {
+                        if state.lock().unwrap().change_scale(ratio).is_none() {
+                            eprintln!("Invalid scale");
+                            continue;
+                        }
+                    }
                     ["press", x, y] => {
                         if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
                             let (x, y) = state.lock().unwrap().logical_point(x, y);
@@ -237,6 +243,16 @@ fn accept(
                     ["release"] => state.lock().unwrap().release(),
                     ["grow"] => state.lock().unwrap().resize_focus(32, 20),
                     ["shrink"] => state.lock().unwrap().resize_focus(-32, -20),
+                    ["key", code, flags] => {
+                        if let (Ok(code), Ok(flags)) = (code.parse::<u32>(), flags.parse::<u32>()) {
+                            if code < 256 && flags < 32 && flags & 1 != 0 {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .keyboard(code, flags & 15, flags & 16 != 0);
+                            }
+                        }
+                    }
                     ["space"] => state.lock().unwrap().key(57),
                     _ => continue,
                 }

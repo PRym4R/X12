@@ -1,14 +1,28 @@
 # X12
 
-An independent experimental Linux window system inspired by [X.Org’s X12 proposal](https://www.x.org/Development/X12/),
-featuring network transparency, software rendering, and replaceable window managers.
+X12 is an independent experimental Linux window system inspired by
+[X.Org’s X12 design notes](https://www.x.org/Development/X12/). It runs
+without X11 or Wayland and supports local and remote applications on the
+same display. X12 has no official affiliation with X.Org.
 
-**0.1.0 source preview** · Linux x86-64 · Experimental wire drafts 0.1 and 0.2
+**Development snapshot** · Linux x86-64 · Experimental wire drafts 0.1 and 0.2
 
-[Release notes and maintainer handoff](RELEASE.md)
+[0.1.0 release notes and maintainer handoff](RELEASE.md)
 
-**[Quick start](docs/QUICKSTART.md)** — Run `make demo` on Linux x86-64
-to exercise the C client and generate a headless landscape snapshot.
+**[Quick start](docs/QUICKSTART.md)** · [SDL2](docs/SDL2.md) · [Roadmap](docs/ROADMAP.md) · [Wire protocol](protocol/draft-0.2.md)
+
+On Debian 13 x86-64, install `build-essential cargo rustc python3 procps coreutils`.
+From the checkout root, run
+
+```sh
+make demo
+make test
+```
+
+The demo checks a C client against a temporary server and writes
+`target/display.png`. It runs headless. For visible output in a test VM,
+see [DRM/KMS](#optional-drmkms-output-linux-x86-64) or
+[fbdev](#standalone-framebuffer-preview-development-branch).
 
 [Contributing](CONTRIBUTING.md) covers code navigation, tests and bug reports.
 
@@ -16,16 +30,28 @@ Original code and documentation are dual-licensed under [MIT](LICENSE-MIT)
 or [Apache-2.0](LICENSE-APACHE). The dwm example retains its
 [upstream notice](examples/dwm-x12/LICENSE).
 
-[Draft 0.2](protocol/draft-0.2.md) · [Roadmap](docs/ROADMAP.md) · [Architecture audit](docs/ARCHITECTURE_AUDIT.md)
+## What works today
 
-X12 explores a network-transparent window system with a software raster
-baseline and replaceable desktop policy. Our first release goal is a small
-system that another developer can build, test and extend independently.
-Longer term, we want to explore a successor to X11.
+- Use Rust or C to create windows on a software-rendered display. Window
+  management policy can run in a separate process.
+- Receive [focused UTF-8 text](#focused-keyboard-input) separately from
+  key events. The reference input provider supports English and Russian.
+- Run the upstream SDL2 chessboard sample with its original application
+  source using the [experimental X12 video driver](docs/SDL2.md).
+  This requires relinking against a private SDL2 build.
+- Upload RGB24, XRGB8888 and ARGB8888 pixels over a byte stream or reuse
+  shared memory locally. See the [pixel layout rules](protocol/buffer-layout.md).
+- Submit frames asynchronously and report changed rectangles in source
+  buffer pixels with `PresentDamage`. The experimental DRM/KMS backend
+  supports live fractional scaling on one output.
+- Use Unix sockets locally or forward a byte stream over SSH. The
+  [transport test](tests/transport.py) uses a loopback TCP relay to check
+  fragmentation, delayed replies and disconnects. Reconnection starts a
+  new session.
 
 ## Single-output scaling
 
-Set a fixed output ratio when starting the server. The default is 1/1.
+Set the initial output ratio when starting the server. The default is 1/1.
 For example, run this after building the debug server:
 
 ```sh
@@ -39,7 +65,20 @@ with standalone fbdev and KMS. The bundled panel demo stays fixed.
 See [scaled presentation](protocol/draft-0.2.md#single-output-scaling-core-2124)
 for client calls. Scaled output uses nearest-neighbor sampling and tracks
 [damage in buffer pixels](protocol/draft-0.2.md#buffer-damage-core-25-and-26).
-Live output scale changes and multi-output routing are pending.
+
+Type `scale 3/2` in the server terminal with `--input-stdin` to switch
+to 150%, then `scale 1/1` to restore 100%. Standalone KMS and fbdev
+accept these commands from a redirected operator pipe when started with
+`X12_SCALE_STDIN=1`. Keep the pipe open for subsequent changes.
+Ordinary application connections have no command to change output scale.
+
+Negotiate `X12_CAP_SCALE | X12_CAP_LIVE_SCALE`, query `x12_get_output`
+after setup and handle `X12_OUTPUT_SCALE_CHANGED`. Existing snapshots
+remain visible where they intersect the new desktop. A client may redraw
+at the new density with a scaled presentation. Windows outside the smaller
+viewport stay at their logical positions. Multi-output routing is pending.
+The [client surface helpers](docs/QUICKSTART.md#integer-density-surfaces)
+select a 1x or 2x backing image for a logical window.
 
 ## Optional DRM/KMS output (Linux x86-64)
 
@@ -76,9 +115,18 @@ the saved CRTC and closes the DRM descriptor before releasing the VT.
 On return it sets the mode again and redraws. SIGTERM requests normal
 shutdown. Crash recovery and monitor hotplug are untested.
 
+Each KMS connection defaults to two outstanding asynchronous submissions
+across its windows. Negotiate `X12_CAP_KMS_PRESENT | X12_CAP_QUEUE_DEPTH`
+and call `x12_set_queue_depth(client, requested, &granted)` while idle.
+The server grants one to four slots. A presented or dropped event frees
+a slot. Buffer release alone only permits reuse of the source image.
+This setting leaves the two DRM buffers and single active flip unchanged.
+
 For the opt-in test use a root SSH session in a disposable bochs-drm
 guest with debugfs mounted, card0 at 1280x800, 800x600 available, tty1
 active and tty2 unused. Run `python3 tests/kms.py --disposable-vm`.
+For a local client and a second client on another machine, see the
+[mixed KMS and SSH test](docs/PERFORMANCE.md#mixed-kms-and-ssh).
 Append `--ps2` only in an idle QEMU guest with the test's i8042 paths.
 Alternatively, load uinput and append `--cursor` to check alternating
 framebuffer IDs and cursor-only updates with a temporary virtual mouse.
@@ -110,7 +158,7 @@ The current mode must be packed BGR24 or BGRX32 with zero offsets, between
 640x400 and 4096x2160. The logical desktop matches the video mode at 1/1.
 Query it with `x12-info`, Rust `Client::display_info()` or C
 `x12_get_display()`. The headless server and bundled QEMU demo keep
-their 640x400 canvas. Dimensions are fixed for the life of a session.
+their 640x400 canvas. Physical mode dimensions stay fixed for the session.
 
 Build from the project root and start the server in the first shell.
 
@@ -186,11 +234,25 @@ the selected keyboard while active. Other keyboards can still type into
 the underlying console. There is no seat authorization yet.
 
 Click a window subscribed to `X12_MASK_KEYBOARD` to focus it. The client
-receives Linux key codes and press, Shift, Ctrl and repeat flags. There
-is no layout translation. The hello example does not subscribe to input.
+receives Linux key codes and press, Shift, Ctrl and repeat flags.
+The hello example does not subscribe to input.
 Ctrl+Alt+F1 through F10 request a VT switch. Ctrl+Alt+Esc stops the server.
 Switching away closes both devices and clears modifiers. On return the
 server rechecks device identity and access before accepting input again.
+
+For [UTF-8 input](protocol/draft-0.2.md#focused-text-input), negotiate
+`X12_CAP_INPUT | X12_CAP_TEXT` and select `X12_MASK_TEXT`. The built-in
+provider starts in English. Alt+Space toggles English and Russian for the
+display while a text window has focus. Alt+apostrophe starts an acute
+accent, then E commits é. Esc or Backspace cancels. This small provider
+covers printable keys, Shift and one dead key. Full IME integration,
+system keymaps and Caps Lock remain open.
+
+Read `Client::event_text()` in Rust or `x12_event_text(client, &length)`
+in C after retrieving an event. The C bytes are borrowed until the next
+successful event delivery or close. Use the length, not strlen. Display
+preedit separately, insert only committed text and clear preedit on cancel.
+The original event structure stays unchanged.
 
 Run `python3 tests/fbdev.py --disposable-vm --vt --mouse --keyboard` in the
 uinput guest to verify focus ordering, exclusive delivery, modifier state,
@@ -306,6 +368,7 @@ cargo test --locked --offline
 cargo build --locked --offline
 python3 tests/conformance.py
 python3 tests/multiclient.py
+python3 tests/transport.py
 python3 tests/input.py
 python3 tests/isolation.py
 python3 tests/approval.py
@@ -316,8 +379,9 @@ python3 examples/snapshot.py
 ```
 
 The Python client starts the server as a subprocess and checks exact pixel
-values and error replies. The [binary draft](protocol/draft-0.1.md) describes
-the implemented subset. One session owns one offscreen image at a time.
+values and error replies. See the [original framing](protocol/draft-0.1.md)
+and [negotiated features](protocol/draft-0.2.md).
+One session owns one offscreen image at a time.
 Present copies the image into any of 16 independent windows. The example
 reads its layers on the 640 x 400 display in tiles and writes target/display.png.
 The interactive QEMU demo uses a separate decorator. The SSH harness
@@ -358,14 +422,14 @@ with dedicated input and output pipes. Keep stdout free of diagnostic text
 in pipe mode. Use one thread per handle. Requests wait for a reply while
 queueing up to 256 intervening events. A full queue or malformed frame
 fails the connection. Close it and reconnect. Positive errors leave it usable.
-Use x12_select_input to subscribe each window before waiting. Without
+Use `x12_subscribe` for Draft 0.2 and `x12_select_input` for legacy clients. Without
 an input source x12_next_event can wait indefinitely.
 
 For headless tests, append --input-stdin to the --listen command.
-The server operator can type press 30 40, release or space on separate
-lines. Coordinates are logical display pixels. Only the server stdin
-accepts these commands. Clients receive events over their Unix sockets.
-See [input selection](protocol/draft-0.1.md) for masks and focus rules.
+The server operator can type `press 30 40`, `release` or `space` on separate
+lines. Pointer commands use physical output pixels. Applications receive
+window-local logical coordinates. See [input selection](protocol/draft-0.2.md)
+for masks and focus rules.
 
 ## Source layout
 
@@ -374,21 +438,15 @@ See [input selection](protocol/draft-0.1.md) for masks and focus rules.
 | crates/client/ | Rust client and C ABI |
 | include/ | Public C header |
 | crates/wire/ | Binary frame codec |
-| crates/server/ | Headless Rust server |
-| tests/ | Independent Python protocol checks |
-| protocol/ | Implemented wire draft |
+| crates/server/ | Software compositor, input, headless, fbdev and DRM/KMS backends |
+| backends/sdl2/ | Experimental SDL2 video driver and build script |
+| tests/ | Protocol, client, display, transport and installation checks |
+| protocol/ | Wire drafts, buffer layout and presentation lifecycle |
 | docs/ | Architecture draft and project roadmap |
 | crates/editor/ | Experimental text editor for the QEMU guest |
 | examples/ | Clients, decorator and window manager experiments |
 | tools/ | Offline checks, source packaging and guest build |
 
-
-
-
 See [Interactive QEMU demo](tools/qemu/README.md) for the diskless Linux build and mouse controls.
-
-
-
-
-See [XWM1](protocol/wm.md) for experimental external window policy,
+See [XWM](protocol/wm.md) for experimental external window policy,
 the docking manager and its failure tests.

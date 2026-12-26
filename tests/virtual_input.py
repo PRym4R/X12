@@ -10,7 +10,7 @@ def create_device(keys=False, suffix=""):
     device = open("/dev/uinput", "wb", buffering=0)
     fcntl.ioctl(device, 0x40045564, 1)
     if keys:
-        for code in (1, 28, 29, 30, 42, 56, 57, 60):
+        for code in (1, 18, 28, 29, 30, 40, 42, 56, 57, 60):
             fcntl.ioctl(device, 0x40045565, code)
     else:
         fcntl.ioctl(device, 0x40045564, 2)

@@ -4,6 +4,8 @@ import fcntl
 import mmap
 import os
 from pathlib import Path
+import select
+import socket
 import re
 import struct
 import subprocess
@@ -52,6 +54,53 @@ def feedback(c, minor, window, cookie):
     fields = HEADER.unpack(receive(c.sock, 28))
     assert fields[:6] == (b"X12\x01", 40, 3, 2, minor, c.seq), fields
     assert struct.unpack(">III", receive(c.sock, 12)) == (window, 1, cookie)
+
+
+def check_depth(path, tty, peer):
+    with ExitStack() as stack:
+        old = Client(stack, path, features=128)
+        old.call(27, 1, error=1)
+        c = Client(stack, path, features=128 | 2048)
+        c.sock.settimeout(12)
+        c.call(27, error=2)
+        c.call(27, 1, 2, error=2)
+        c.call(27, 0, error=2)
+        c.call(2, 1, 8, 8)
+        for i in range(1, 6):
+            c.call(7, i, 40*i, 80, 8, 8)
+        for depth in (1, 3, 4):
+            requested = 0xffffffff if depth == 4 else depth
+            assert c.call(27, requested) == (depth,)
+            fcntl.ioctl(tty, 0x5606, 2)
+            wait(lambda: Path("/sys/class/tty/tty0/active").read_text().strip() == "tty2")
+            for i in range(1, depth+1):
+                c.call(3, 1, 0, 0, 8, 8, 0x115500 + i)
+                c.call(17, i, 1, i)
+                feedback(c, 1, i, i)
+            c.call(27, 2, error=3)
+            c.call(17, depth+1, 1, 99, error=3)
+            assert peer.call(1) == ()
+            fcntl.ioctl(tty, 0x5606, 1)
+            for i in range(1, depth+1):
+                feedback(c, 3, i, i)
+            fb = scanout()[0]
+            assert pixel(fb, depth*40, 80) == 0x115500 + depth
+            assert pixel(fb, (depth+1)*40, 80) == 0
+        assert c.call(27, 1) == (1,)
+        # Leave one session unread until its socket stops accepting writes.
+        old.sock.settimeout(0.5)
+        burst = b"".join(HEADER.pack(b"X12\x01", 28, 0, 0, 1, n, 0)
+                         for n in range(old.seq+1, old.seq+40001))
+        try:
+            old.sock.sendall(burst)
+        except (TimeoutError, BrokenPipeError, ConnectionResetError):
+            pass
+        else:
+            raise AssertionError("expected backpressure or disconnect")
+        c.call(17, 1, 1, 101)
+        feedback(c, 1, 1, 101)
+        feedback(c, 3, 1, 101)
+    print("PASS: KMS depths 1/3/4, busy resize, admission and stalled peer")
 
 
 def check_feedback(path, tty, peer):
@@ -155,9 +204,65 @@ def check_flips(client, mouse):
     print("PASS: cursor-only flips restore both pages after jumps and overlapping moves")
 
 
+def relay(path):
+    with socket.socket(socket.AF_UNIX) as peer:
+        peer.connect(path)
+        while True:
+            ready, _, _ = select.select([0, peer], [], [], 30)
+            if not ready:
+                raise TimeoutError("idle SSH relay")
+            for src in ready:
+                data = os.read(0, 65536) if src == 0 else peer.recv(65536)
+                if not data:
+                    return
+                if src == 0:
+                    peer.sendall(data)
+                else:
+                    sys.stdout.buffer.write(data)
+                    sys.stdout.buffer.flush()
+
+
+def mixed(path, c):
+    def pair(left, right, extra=None):
+        fb = scanout()[0]
+        return (pixel(fb) == left and pixel(fb, 120, 120) == right
+                and (extra is None or pixel(fb, 510, 110) == extra))
+
+    print("READY", path, flush=True)
+    wait(lambda: pair(0x137BA5, 0xAB1200))
+    with ExitStack() as stack:
+        local = Client(stack, path, features=128 | 512 | 1024)
+        local.call(2, 1, 32, 32)
+        local.call(7, 1, 500, 100, 32, 32)
+        print("START", flush=True)
+        samples = []
+        for i in range(100):
+            local.call(3, 1, 0, 0, 32, 32, 0x330000 + i)
+            start = time.monotonic_ns()
+            local.call(17, 1, 1, i)
+            ack = time.monotonic_ns()
+            feedback(local, 1, 1, i)
+            released = time.monotonic_ns()
+            feedback(local, 3, 1, i)
+            samples.append((ack-start, released-start, time.monotonic_ns()-start))
+        wait(lambda: pair(0x137BA5, 0xAB1264, 0x330063))
+        for name, values in zip(("ack", "release", "completion"), zip(*samples)):
+            print("local", name, *(round(sorted(values)[p-1]/1e6, 3) for p in (50, 95, 99)))
+        print("DROP", flush=True)
+        wait(lambda: pair(0x137BA5, 0))
+        c.call(3, 1, 0, 0, 64, 64, 0x215643)
+        c.call(8, 1, 1)
+        wait(lambda: pair(0x215643, 0))
+        print("PASS: simultaneous local and SSH scanout, disconnect and local repaint", flush=True)
+
+
+if len(sys.argv) == 3 and sys.argv[1] == '--relay':
+    relay(sys.argv[2])
+    sys.exit(0)
+with_ssh = sys.argv[1:] == ['--disposable-vm', '--ssh']
 with_input = sys.argv[1:] == ["--disposable-vm", "--ps2"]
 with_mouse = sys.argv[1:] == ["--disposable-vm", "--cursor"]
-if not __debug__ or (not with_input and not with_mouse and sys.argv[1:] != ["--disposable-vm"]):
+if not __debug__ or (not with_ssh and not with_input and not with_mouse and sys.argv[1:] != ["--disposable-vm"]):
     sys.exit("Run only with --disposable-vm and assertions enabled")
 assert Path("/sys/class/tty/tty0/active").read_text().strip() == "tty1"
 original = scanout()
@@ -195,6 +300,11 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
             c.call(3, 1, 0, 0, 64, 64, 0x137BA5)
             c.call(8, 1, 1)
             wait(lambda: visible(0x137BA5))
+            if with_ssh:
+                mixed(path, c)
+                c.call(3, 1, 0, 0, 64, 64, 0x137BA5)
+                c.call(8, 1, 1)
+                wait(lambda: visible(0x137BA5))
             check_flips(c, mouse)
             check_patches(c, path)
             fcntl.ioctl(tty, 0x5606, 2)
@@ -205,6 +315,7 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
             fcntl.ioctl(tty, 0x5606, 1)
             wait(lambda: visible(0xAC4219))
             check_feedback(path, tty, c)
+            check_depth(path, tty, c)
     finally:
         server.terminate()
         server.wait(timeout=8)
@@ -216,12 +327,12 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
 
     scaled = Path(tmp) / "scaled"
     args[2] = scaled
-    server = subprocess.Popen(args, stdin=subprocess.DEVNULL,
-                              env=dict(os.environ, X12_OUTPUT_SCALE="5/4"))
+    server = subprocess.Popen(args, stdin=subprocess.PIPE,
+                              env=dict(os.environ, X12_OUTPUT_SCALE="5/4", X12_SCALE_STDIN="1"))
     try:
         wait((scaled / "display.sock").is_socket)
         with ExitStack() as stack:
-            c = Client(stack, scaled / "display.sock", features=512 | 128 | 1024)
+            c = Client(stack, scaled / "display.sock", features=512 | 128 | 1024 | 4096)
             c.sock.settimeout(12)
             assert c.call(6)[:2] == (640, 480)
             assert c.call(21) == (800, 600, 5, 4)
@@ -247,6 +358,46 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
                     assert pixel(fb, px, 10) == c.call(23, px, 10, 1, 1)[0]
             assert pixel(fb, 14, 10) == 0x112233 and pixel(fb, 15, 10) == 0x137BA5
             assert pixel(fb, 214, 10) == 0x443322 and pixel(fb, 215, 10) == 0xAC4219
+            legacy = Client(stack, scaled / "display.sock")
+            legacy.call(2, 1, 4, 4)
+            legacy.call(7, 1, 0, 0, 4, 4)
+            legacy.call(3, 1, 0, 0, 4, 4, 0x559944)
+            legacy.call(8, 1, 1)
+            adaptive = Client(stack, scaled / "display.sock", features=4096 | 512 | 128)
+            adaptive.call(7, 1, 344, 8, 32, 32)
+            for cookie, (n, d) in enumerate([(1,1), (5,4), (3,2), (2,1), (1,1)], 200):
+                server.stdin.write(f"scale {n}/{d}\n".encode())
+                server.stdin.flush()
+                c.event(1, (0, n, d), 3)
+                assert c.call(21) == (800, 600, n, d)
+                assert legacy.call(6) == c.call(6)
+                edge = 328*n//d
+                def repainted():
+                    fb = scanout()[0]
+                    return (pixel(fb, edge-1, 100) == 0xAC4219 and pixel(fb, edge, 100) == 0
+                            and pixel(fb, 4*n//d-1, 1) == 0x559944 and pixel(fb, 4*n//d, 1) == 0)
+                wait(repainted)
+                adaptive.event(1, (0, n, d), 3)
+                if cookie > 200:
+                    adaptive.call(5, 1)
+                side = 32*n//d
+                adaptive.call(2, 1, side, side)
+                adaptive.call(3, 1, 0, 0, side, side, 0x881100 + cookie)
+                adaptive.call(24, 1, 1, cookie, 32, 32, n, d)
+                feedback(adaptive, 1, 1, cookie)
+                feedback(adaptive, 3, 1, cookie)
+                fb = scanout()[0]
+                assert pixel(fb, 376*n//d-1, 8*n//d) == 0x881100 + cookie
+                assert pixel(fb, 376*n//d, 8*n//d) == 0
+                color = 0x334400 + cookie
+                c.call(3, 1, 0, 0, 8, 8, color)
+                c.call(26, 1, 1, cookie, 320, 200, 2, 1, 0, 0, 8, 8)
+                feedback(c, 1, 1, cookie)
+                feedback(c, 3, 1, cookie)
+                fb = scanout()[0]
+                assert pixel(fb, 12*n//d-1, 8*n//d) == color
+                assert pixel(fb, 12*n//d, 8*n//d) == 0x137BA5
+            print("PASS: live KMS scaling, legacy repaint and incremental feedback")
     finally:
         server.terminate()
         server.wait(timeout=8)

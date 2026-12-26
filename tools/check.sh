@@ -7,10 +7,10 @@ if test -f SHA256SUMS; then sha256sum --quiet -c SHA256SUMS; fi
 cargo test --workspace --locked --offline
 cargo build --workspace --locked --offline
 gcc -Wall -Wextra -Werror -Iinclude tests/client.c target/debug/libx12.a -lpthread -ldl -lm -o target/client-test
-for suite in conformance multiclient input isolation approval manager dwm unmanaged client info shm scale; do
+for suite in conformance multiclient input isolation approval manager dwm unmanaged client info shm scale transport; do
     timeout 90 python3 "tests/$suite.py"
 done
 python3 examples/snapshot.py
 test -s target/display.png
 cargo build --workspace --release --offline --locked
-echo "PASS: offline workspace, twelve integration suites, snapshot and release build"
+echo "PASS: offline workspace, thirteen integration suites, snapshot and release build"

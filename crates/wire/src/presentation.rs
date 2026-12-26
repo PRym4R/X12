@@ -146,6 +146,15 @@ impl Timeline {
         Ok(())
     }
 
+    /// A new admission limit never evicts previously accepted work.
+    pub fn set_depth(&mut self, depth: usize) -> bool {
+        if depth == 0 || !self.pending.is_empty() {
+            return false;
+        }
+        self.max_pending = depth;
+        true
+    }
+
     pub fn in_flight(&self) -> usize {
         self.pending.len()
     }

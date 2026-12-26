@@ -1,4 +1,4 @@
-# X12 0.1.0 source preview
+# X12 development snapshot (package version 0.1.0)
 
 This independent experimental project targets Linux x86-64. It has no
 official X.org status. Package version 0.1.0 includes two experimental
@@ -20,7 +20,7 @@ sha256sum -c SHA256SUMS
 sh tools/check.sh
 ```
 
-The check runs Rust tests and ten integration suites, renders a PNG and
+The check runs Rust tests and thirteen integration suites, renders a PNG and
 builds release artifacts. The approval expiry test waits 15 seconds.
 Find the server at `target/release/x12-server`, the client library at
 `target/release/libx12.a` and the snapshot at `target/display.png`.
@@ -35,26 +35,27 @@ archive with the tested Python and zlib, not to compiled binaries.
 
 ## Scope and limitations
 
-- The headless server uses one 640 × 400 logical output. Eight simultaneous
+- The headless server uses one 640 × 400 output at 1x by default. Eight simultaneous
   Unix sessions, one mutable image and 16 windows per session are supported.
 - SSH tests use a trusted relay and synthetic input. No native TCP listener,
   encrypted X12 transport or session resumption is included. The optional
   approval mode identifies the local socket peer only. Use a trusted host.
-- The QEMU demo is separate from the socket listener. The decorator can
+- Standalone fbdev and DRM/KMS support one output with live scaling.
+  The QEMU panel demo accepts Unix socket clients. The decorator can
   read minimized content. Manager processes run with the server account.
   Avoid running untrusted helpers. No production desktop security claim.
 - Connection setup remains synchronous. See [batching limits](docs/PERFORMANCE.md).
-  The editor and manager examples are test fixtures. No X11 ABI, GPU
-  backend, toolkit port or distribution integration is included.
+  The editor and manager examples are test fixtures. The optional
+  [SDL2 driver](docs/SDL2.md) requires relinking and supports one software
+  window per process. GPU acceleration and X11 compatibility remain open.
 
 ## Maintainer handoff
 
 Start with the offline checks. Next, run them on a second Linux installation
 and record the OS, architecture, package versions and archive hash. For a
 failure, report the failing command, expected and observed output, protocol
-profile and smallest reproducer to the distributor or repository issue
-tracker once available. Omit credentials and private application data.
-There is no public issue tracker configured in this source archive.
+profile and smallest reproducer in the [issue tracker](https://github.com/PRym4R/X12/issues).
+Omit credentials and private application data.
 
 ## Licensing
 
