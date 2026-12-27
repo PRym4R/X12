@@ -35,6 +35,10 @@ Bit value 2048 enables SetQueueDepth together with KMS presentation (128).
 Bit value 4096 subscribes to single-output scale events on event-capable
 sessions. Negotiate bit 512 as well for GetOutput and scaled presentation.
 Bit value 8192 enables UTF-8 text events when input (2) is also enabled.
+Bit value 16384 enables input transitions, hover and wheel events with input (2).
+Bit value 32768 enables the text clipboard with input (2).
+Bit value 65536 enables system-heap DMA-BUF snapshots with Pixels32 (256).
+Bit value 131072 enables experimental VirtIO fullscreen presentation.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -88,8 +92,62 @@ creation. See tests/conformance.py, tests/input.py and tests/client.c.
 
 Send window ID and event mask (two u32 words). Bits 0 through 4 keep
 their Draft 0.1 meanings. Mask value 64 requests focused text input and
-requires feature 8192. Zero unsubscribes. Extra words, mask value 32 and
+requires feature 8192. Mask value 128 requires feature 16384.
+Zero unsubscribes. Extra words, mask value 32 and
 unknown mask bits return error 2. There is no title region or controls flag.
+
+## Text clipboard
+
+Negotiate both input (2) and clipboard (32768). Missing features return
+error 1. Each display has one initially empty clipboard. The server checks
+keyboard focus and accesses the clipboard under the same display lock.
+Only the session owning the focused window may read or replace the text.
+Other sessions, including all sessions when focus is absent, get error 4.
+
+| Core operation | Request payload | Success payload |
+| --- | --- | --- |
+| 28 SetClipboard | UTF-8 text, empty to clear | Empty |
+| 29 GetClipboard | Empty | Current UTF-8 text, empty if cleared |
+
+Text occupies the entire payload, up to 16384 bytes without NUL, padding
+or a length prefix. Invalid requests return error 2 without changing the
+clipboard. Clients reject malformed text replies as protocol errors.
+Focus changes preserve content. Disconnecting the last writer clears it.
+Disconnecting a previous writer has no effect after replacement.
+
+Any focused session, including one reached over a tunnel, can read the
+text without a paste gesture. Applications should read on user request.
+There is no history, rich content, change notification or host OS bridge.
+
+## Input transitions
+
+Negotiate 2 and 16384 and select mask 128 on each participating window.
+Combine it with mask 8 for keyboard transitions, 1 for left-button
+transitions and 16 for motion during a drag. Ordinary presses keep their
+existing minor numbers. New events use kind 3, major 1 and the standard
+three-word input payload (window, a, b).
+
+| Minor | Rust/C kind | a | b |
+| --- | --- | --- | --- |
+| 6 | 14 KeyUp | Linux key code | Remaining Shift (2) and Ctrl (4) flags |
+| 7 | 15 LeftUp | Local logical x | Local logical y |
+| 8 | 16 Hover | Local logical x | Local logical y |
+| 9 | 17 Wheel | Signed horizontal steps, positive right | Signed vertical steps, positive up |
+
+Key presses include left and right Shift, Ctrl and Alt transitions in this
+profile. A repeat carries bit 8 and requires a matching held key in the
+focused window. Duplicate downs and unmatched ups are suppressed.
+Focus loss, keyboard loss, VT release and removal of the keyboard or state
+mask finish held keys with KeyUp and zero modifiers. Pending text is
+cancelled on focus loss. A release after cancellation cannot affect the
+new target. Connection loss discards state.
+
+LeftUp returns to the press recipient with the last tracked position
+clipped to the window. Drag cancellation, including mouse loss, also
+ends the press. Hover and wheel target the subscribed topmost window at
+the pointer without changing keyboard focus. Wheel deltas use signed
+32-bit two's complement in the existing u32 fields. High-resolution
+wheel fractions and other buttons are outside this profile.
 
 ## Focused text input
 
@@ -122,8 +180,9 @@ surrounding-text protocol is implied by these events.
 Input events require an established session with bit 2 enabled, kind 3,
 major 1 and the sequence of the last reply or error. Check the header,
 sequence and negotiated payload ceiling before skipping any event.
-Without bit 4, only minors 1 through 5 with exactly 12 bytes are valid
-for major 1, even if text input raises the event ceiling.
+Without bit 4, major 1 events require exactly 12 bytes, even if text
+input raises the event ceiling. Minors 1 through 5 are the base set.
+Minors 6 through 9 also require feature 16384.
 
 With bit 4, the negotiated ceiling can range from 12 to 256 bytes.
 Minors 1 through 5 retain the first three big-endian words (window, a, b).
@@ -165,6 +224,92 @@ for a negotiated connection with a live image at least 2 × 1 pixels wide.
 const uint8_t pixels[] = {255, 0, 0, 0, 128, 255};
 int status = x12_upload_rgb(client, image, 0, 0, 2, 1, pixels, sizeof pixels);
 ```
+
+## VirtIO direct scanout
+
+Negotiate bit 131072 only on a local Unix socket. The Linux x86-64 KMS
+server offers this capability with `X12_PRIME=virtio`, no configured input
+devices and a standalone display. Use a trusted producer and a dedicated
+display. The server verifies the VirtIO exporter using procfs but cannot
+prove that the producer has finished rendering or declared the layout
+correctly. There is no acquire fence in this profile.
+
+The requester must own the sole window. It must be visible at (0,0),
+cover the entire output at scale 1:1 and already have a presented software
+snapshot. No overlay or queued asynchronous presentation may be pending.
+Eligibility is checked on submission and again by the display thread.
+
+* **PrimeFlip (core 31)** carries seven big-endian u32 words in order:
+  window, physical width, physical height, XRGB8888 (1), byte pitch,
+  modifier high and modifier low. Both modifier words must be zero.
+  Attach one VirtIO DMA-BUF via SCM_RIGHTS on the first byte. Use one
+  linear plane at offset zero, pitch divisible by four in [4 × width,
+  32768] and storage covering pitch × height. Finish producer writes
+  before submission. The display thread imports the descriptor, registers
+  a framebuffer and waits for a page flip without holding the display lock.
+* **PrimeEnd (core 32)** carries only the window ID without a descriptor.
+  It forces a full software redraw and waits for completion.
+
+Both success replies are empty. PrimeFlip confirms the new frame reached
+scanout and retires the **previous** buffer. The new storage must remain
+immutable until a later successful replacement with different storage
+or a successful PrimeEnd. The sender may close its fd after submission.
+There are no asynchronous frame events for these operations. A failed
+request or lost connection does not authorize reuse. On ambiguous failure
+abandon the allocation. Use different storage for retries.
+
+Error 1 indicates an unavailable path, unsupported exporter, format or
+modifier. Error 2 indicates a bad payload, fd, size or pitch. Error 3
+indicates an inactive VT or busy queue. Error 4 indicates an ineligible
+window or owner. A fatal display error can terminate the session.
+Direct frames bypass composition and readback. Software snapshot reads
+still return the last ordinary presentation. A repaint, VT return or
+disconnect restores software composition. No early-release event is sent.
+
+## System-heap DMA-BUF snapshot
+
+Core 30, ImportDmaSystem, is an opt-in Linux x86-64 Unix socket operation.
+Set `X12_DMABUF=system` on the server for trusted local tests. The server
+requires procfs to identify the system exporter. Require Pixels32 (256)
+and offer DMA_SYSTEM (65536) only on direct descriptor-capable connections.
+Leave it off for SSH and byte relays. The default server leaves it disabled.
+
+Attach one readable DMA-BUF from `/dev/dma_heap/system` via SCM_RIGHTS on
+the first byte. The 44-byte body uses big-endian fields in this order.
+
+| Byte offset | Type | Meaning |
+| --- | --- | --- |
+| 0 | u32 | Existing session image ID |
+| 4, 8 | u32 each | Width and height matching the image in pixels |
+| 12 | u32 | 1 for opaque BGRX or 2 for straight BGRA |
+| 16 | u32 | Plane count, exactly 1 |
+| 20, 28 | u64 each | Byte offset and byte stride, both multiples of four |
+| 36 | u64 | Linux DRM modifier, only explicit linear (0) |
+
+Stride must cover a full pixel row. The checked final row end must fit
+the descriptor's actual storage and the 64 MiB mapping ceiling. Only
+pixels are read. Missing capabilities, unsupported formats, plane counts,
+modifiers or exporters, mapping and CPU synchronization failures return
+1. Missing fd, ordinary files, invalid lengths, dimensions or bounds return
+2. Resource limits return 3 and unknown images return 4. As with shared RGB,
+truncated ancillary data or extra descriptors terminate the connection.
+On rejection the previous image survives.
+
+Complete all producer work before sending and keep pixels stable through
+the reply. The server brackets CPU reads with DMA_BUF_IOCTL_SYNC START/END
+READ, drops the mapping and its descriptor, then sends an empty success
+reply. This is a synchronous copy into the mutable image. Present remains
+separate. No GPU fences, retained device buffers or scanout are implied.
+Cache synchronization does not replace producer completion. A racing writer
+can tear pixels. Keep this adapter disabled for untrusted producers.
+
+The Rust and C helpers borrow the descriptor. If negotiation fails or the
+operation returns 1, callers can use Upload32 with a CPU-readable linear
+copy. Never treat tiled storage as linear or retry a failed transport.
+
+Run `cargo build --workspace` and `python3 tests/dma.py --system-heap`
+with access to the system heap to require real descriptor transfers.
+The default suite exercises rejection and fallback without a heap device.
 
 ## UploadSharedRGB (core 14)
 

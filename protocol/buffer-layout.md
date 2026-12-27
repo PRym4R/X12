@@ -28,11 +28,16 @@ discard X before storage and damage comparisons. Row padding is never
 part of the payload. See [encoder capture](../tests/client.py) and
 [raw decoder vectors](../tests/conformance.py).
 
-## Proposed ImportBuffer contract
+The optional [system-heap snapshot](draft-0.2.md#system-heap-dma-buf-snapshot)
+accepts one linear DMA-BUF plane for a synchronous CPU copy. Its format
+codes explicitly fix alpha association. The server validates alignment
+of both byte offset and stride before reading words.
+
+## Proposed retained ImportBuffer contract
 
 The [reference validator](../crates/wire/src/layout.rs) checks packed
-linear extents and includes an NV12 geometry example. No import opcode,
-YUV rendering support or native ABI is assigned.
+linear extents and includes an NV12 geometry example. Retained imports
+and YUV rendering have no assigned opcode.
 
 * A descriptor includes width, height, pixel format, alpha association
   and an ordered list of planes. Each plane identifies session-local

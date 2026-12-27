@@ -1,4 +1,4 @@
-//! Reference layout rules for future buffer imports. No native handles or wire ABI.
+//! Linear layout validation for DMA-BUF snapshots and proposed retained imports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Alpha {
     Opaque,

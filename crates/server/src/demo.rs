@@ -67,6 +67,8 @@ pub fn render(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let shared = Shared::default();
+    #[cfg(feature = "kms")]
+    let (prime_tx, prime_rx) = mpsc::sync_channel::<super::prime::Request>(1);
     let bundled = dir.is_none();
     let (lw, lh) = if bundled { (640, 400) } else { (w, h) };
     shared.lock().unwrap().size = super::display::Size {
@@ -111,6 +113,12 @@ pub fn render(
         #[cfg(feature = "kms")]
         if matches!(&fb, super::output::Output::Kms(_)) {
             shared.lock().unwrap().kms_feedback = true;
+            if mouse_path.is_none()
+                && keyboard_path.is_none()
+                && std::env::var("X12_PRIME").as_deref() == Ok("virtio")
+            {
+                shared.lock().unwrap().prime = Some(prime_tx);
+            }
         }
         shared.lock().unwrap().track_damage();
         if std::env::var("X12_SCALE_STDIN").as_deref() == Ok("1") {
@@ -251,8 +259,20 @@ pub fn render(
     let origin = (h - vh) / 2 * stride + (w - vw) / 2 * (bpp / 8);
     let columns: Vec<_> = (0..vw).map(|col| col * lw / vw).collect();
     eprintln!("X12 ready");
+    #[cfg(feature = "kms")]
+    let mut direct = false;
+    #[cfg(feature = "kms")]
+    let mut request: Option<super::prime::Request> = None;
     loop {
         let pos = (x as usize, y as usize);
+        #[cfg(feature = "kms")]
+        if direct && repaint {
+            full = true;
+        }
+        #[cfg(feature = "kms")]
+        if request.as_ref().is_some_and(|r| r.buffer.is_none()) {
+            full = true;
+        }
         if console.as_ref().is_none_or(|c| c.active) && (full || repaint || pos != previous) {
             let start = Instant::now();
             let mut bands = Vec::new();
@@ -351,8 +371,34 @@ pub fn render(
                 *count += 1;
             }
             previous = pos;
+            #[cfg(feature = "kms")]
+            {
+                direct = false;
+            }
             full = false;
             repaint = false;
+        }
+        #[cfg(feature = "kms")]
+        if let Some(job) = request.take() {
+            let result = if console.as_ref().is_some_and(|c| !c.active) {
+                Err(3)
+            } else if !shared.lock().unwrap().prime_target(job.owner, job.window) {
+                Err(4)
+            } else if let Some((file, pitch)) = job.buffer {
+                if let super::output::Output::Kms(card) = &mut fb {
+                    if card.prime(&file, pitch)? {
+                        direct = true;
+                        Ok(())
+                    } else {
+                        Err(1)
+                    }
+                } else {
+                    Err(1)
+                }
+            } else {
+                Ok(())
+            };
+            let _ = job.done.send(result);
         }
         let mut events = Vec::new();
         if mouse.is_some() || keyboard.is_some() {
@@ -360,7 +406,7 @@ pub fn render(
                 super::evdev::read(mouse.as_mut(), keyboard.as_mut(), &mut events)?
             {
                 if lost_keys {
-                    shared.lock().unwrap().wm.cancel_text();
+                    shared.lock().unwrap().wm.reset_keys();
                     keyboard = None;
                     keys_device = None;
                     modifiers = 0;
@@ -387,6 +433,17 @@ pub fn render(
         }
         // Consume the entire device batch before acknowledging a VT release.
         for (kind, code, v) in events.into_iter().chain(rx.try_iter().take(127)) {
+            #[cfg(feature = "kms")]
+            if (kind, code) == (u16::MAX, x12_wire::PRIME_FLIP) {
+                if let Ok(job) = prime_rx.try_recv() {
+                    if request.is_some() {
+                        let _ = job.done.send(Err(3));
+                    } else {
+                        request = Some(job);
+                    }
+                }
+                continue;
+            }
             if kind == super::vt::SIGNAL {
                 if let Some(c) = console.as_mut() {
                     if code == super::vt::REBIND {
@@ -403,7 +460,7 @@ pub fn render(
                         continue;
                     }
                     drop(keyboard.take());
-                    shared.lock().unwrap().wm.cancel_text();
+                    shared.lock().unwrap().wm.reset_keys();
                     modifiers = 0;
                     if mouse.take().is_some() {
                         shared.lock().unwrap().cancel_drag();
@@ -445,6 +502,17 @@ pub fn render(
                     } else {
                         modifiers |= flag
                     }
+                    let state = u32::from(v != 0)
+                        | if modifiers & 3 != 0 { 2 } else { 0 }
+                        | if modifiers & 12 != 0 { 4 } else { 0 }
+                        | if v == 2 { 8 } else { 0 };
+                    display.keyboard(code as u32, state, modifiers & 48 != 0);
+                    continue;
+                }
+                if code < 256 && v == 0 {
+                    let state = if modifiers & 3 != 0 { 2 } else { 0 }
+                        | if modifiers & 12 != 0 { 4 } else { 0 };
+                    display.keyboard(code as u32, state, modifiers & 48 != 0);
                     continue;
                 }
                 if keyboard.is_some() && modifiers & 12 != 0 && modifiers & 48 != 0 {
@@ -476,6 +544,11 @@ pub fn render(
             match (kind, code) {
                 (u16::MAX, _) if !bundled => repaint = true,
                 (u16::MAX, _) => full = true,
+                (2, 6 | 8) => {
+                    let (px, py) = display.logical_point(x as u32, y as u32);
+                    let (dx, dy) = if code == 6 { (v, 0) } else { (0, v) };
+                    display.wheel(px, py, dx, dy);
+                }
                 (2, 0 | 1) => {
                     let old = (x, y);
                     if code == 0 {

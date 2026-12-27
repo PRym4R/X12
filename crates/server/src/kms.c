@@ -9,6 +9,8 @@
 #include <sys/mman.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
+#include <drm_fourcc.h>
+#include <sys/stat.h>
 
 struct buffer {
     uint32_t handle, fb;
@@ -20,6 +22,7 @@ struct output {
     int fd, active, front, pending;
     drmModeCrtc *saved;
     uint32_t connector;
+    uint32_t width, height, direct, queued;
     struct buffer buffers[2];
 };
 
@@ -29,6 +32,8 @@ int x12_kms_stop(struct output *o) {
     if (o->active && drmModeSetCrtc(o->fd, c->crtc_id, c->buffer_id, c->x, c->y,
                                    &o->connector, 1, &c->mode))
         error = errno ? errno : EIO;
+    if (o->queued) drmModeRmFB(o->fd, o->queued);
+    if (o->direct) drmModeRmFB(o->fd, o->direct);
     for (int i = 0; i < 2; i++) {
         struct buffer *b = &o->buffers[i];
         if (b->pixels != MAP_FAILED) munmap(b->pixels, b->size);
@@ -45,6 +50,8 @@ struct output *x12_kms_start(int fd, uint32_t width, uint32_t height, uint32_t *
     struct output *o = calloc(1, sizeof(*o));
     if (!o) return NULL;
     o->fd = fd;
+    o->width = width;
+    o->height = height;
     o->buffers[0].pixels = o->buffers[1].pixels = MAP_FAILED;
     drmModeRes *resources = drmModeGetResources(fd);
     drmModeConnector *selected = NULL;
@@ -129,7 +136,7 @@ int x12_kms_copy(struct output *o, size_t offset, const unsigned char *src, size
 static void flipped(int fd, unsigned seq, unsigned sec, unsigned usec, void *data) {
     (void)fd; (void)seq; (void)sec; (void)usec;
     struct output *o = data;
-    o->front = 1 - o->front;
+    if (!o->queued) o->front = 1 - o->front;
     o->pending = 0;
 }
 
@@ -139,9 +146,9 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-int x12_kms_flip(struct output *o) {
+static int switch_fb(struct output *o, uint32_t fb) {
     if (o->pending) return EBUSY;
-    if (drmModePageFlip(o->fd, o->saved->crtc_id, o->buffers[1 - o->front].fb,
+    if (drmModePageFlip(o->fd, o->saved->crtc_id, fb,
                         DRM_MODE_PAGE_FLIP_EVENT, o))
         return errno ? errno : EIO;
     o->pending = 1;
@@ -157,5 +164,46 @@ int x12_kms_flip(struct output *o) {
         if (!result) return ETIMEDOUT;
         if (!(pfd.revents & POLLIN) || drmHandleEvent(o->fd, &events)) return EIO;
     }
+    /* Only the completed flip retires the old scanout. On timeout keep
+       both FBs pinned until stop restores the saved CRTC. */
+    uint32_t retired = o->direct;
+    o->direct = o->queued;
+    o->queued = 0;
+    if (retired && drmModeRmFB(o->fd, retired)) return errno ? errno : EIO;
     return 0;
+}
+
+int x12_kms_flip(struct output *o) {
+    return switch_fb(o, o->buffers[1 - o->front].fb);
+}
+
+/* Internal trusted-producer path only. The producer guarantees a complete
+   linear XRGB8888 frame and keeps it immutable through the NEXT flip.
+   Resume composition with a full redraw of both software buffers. */
+int x12_kms_prime_flip(struct output *o, int dma, uint32_t pitch) {
+    if (o->pending) return EBUSY;
+    struct stat st;
+    if (fstat(dma, &st)) return errno;
+    if (pitch % 4 || pitch < 4ull * o->width || pitch > 32768 ||
+        st.st_size < 0 || (uint64_t)st.st_size < (uint64_t)pitch * o->height)
+        return EINVAL;
+    uint32_t handles[4] = {0}, pitches[4] = {pitch}, offsets[4] = {0};
+    if (drmPrimeFDToHandle(o->fd, dma, handles)) return errno ? errno : EIO;
+    /* PRIME may return an existing handle on this DRM file description. */
+    if (handles[0] == o->buffers[0].handle || handles[0] == o->buffers[1].handle)
+        return EINVAL;
+    uint32_t fb = 0;
+    int rc = drmModeAddFB2(o->fd, o->width, o->height, DRM_FORMAT_XRGB8888,
+                           handles, pitches, offsets, &fb, 0);
+    int error = rc ? (errno ? errno : EIO) : 0;
+    /* The framebuffer now holds its own reference to the storage. */
+    drmCloseBufferHandle(o->fd, handles[0]);
+    if (error) return error;
+    o->queued = fb;
+    error = switch_fb(o, fb);
+    if (error && !o->pending && o->queued) {
+        drmModeRmFB(o->fd, o->queued);
+        o->queued = 0;
+    }
+    return error;
 }

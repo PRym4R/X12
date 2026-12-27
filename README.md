@@ -36,11 +36,18 @@ or [Apache-2.0](LICENSE-APACHE). The dwm example retains its
   management policy can run in a separate process.
 - Receive [focused UTF-8 text](#focused-keyboard-input) separately from
   key events. The reference input provider supports English and Russian.
+- Exchange up to 16 KiB of [UTF-8 clipboard text](protocol/draft-0.2.md#text-clipboard)
+  between focused applications on the same X12 display.
 - Run the upstream SDL2 chessboard sample with its original application
   source using the [experimental X12 video driver](docs/SDL2.md).
-  This requires relinking against a private SDL2 build.
+  Multiple software windows can share one connection. Applications need
+  relinking against a private SDL2 build.
 - Upload RGB24, XRGB8888 and ARGB8888 pixels over a byte stream or reuse
   shared memory locally. See the [pixel layout rules](protocol/buffer-layout.md).
+- On Linux x86-64, optionally [copy a linear system-heap DMA-BUF](protocol/draft-0.2.md#system-heap-dma-buf-snapshot)
+  into an image over a local Unix socket. This path still uses the CPU.
+- Try [fullscreen VirtIO scanout](protocol/draft-0.2.md#virtio-direct-scanout)
+  from a separate C client. The experimental KMS path is disabled by default.
 - Submit frames asynchronously and report changed rectangles in source
   buffer pixels with `PresentDamage`. The experimental DRM/KMS backend
   supports live fractional scaling on one output.
@@ -121,6 +128,42 @@ and call `x12_set_queue_depth(client, requested, &granted)` while idle.
 The server grants one to four slots. A presented or dropped event frees
 a slot. Buffer release alone only permits reuse of the source image.
 This setting leaves the two DRM buffers and single active flip unchanged.
+
+**Optional PRIME backend test.** Run only over SSH in an idle disposable
+Linux VM with QEMU `-vga none -device virtio-vga`, a single active connector
+on `/dev/dri/card0` and an 800×600 mode. Stop the server first. This test
+takes DRM master and changes the guest display for about nine seconds.
+
+```sh
+mkdir -p target
+cc -Wall -Wextra -Werror tests/prime.c $(pkg-config --cflags --libs libdrm) -o target/prime
+target/prime --disposable-vm
+```
+
+The [probe](tests/prime.c) fills two linear buffers on a separate DRM
+file description using the CPU. The KMS backend imports each DMA-BUF
+and flips it without copying pixels into a compositor buffer. Expect
+two four-color patterns, a solid blue screen and the original console.
+The test checks active framebuffer IDs and restoration. It bypasses the
+X12 wire protocol. It does not measure GPU rendering or copies inside QEMU.
+
+**End-to-end PRIME test.** In the same disposable VM, use an idle tty1
+with debugfs mounted. This launches the actual X12 server and a separate
+[C client](tests/prime-client.c). Run as a user with DRM and VT access.
+
+```sh
+cargo build --locked --offline -p x12-client
+cargo build --locked --offline -p x12-server --features kms
+cc -Wall -Wextra -Werror -Iinclude tests/prime-client.c target/debug/libx12.a \
+    $(pkg-config --cflags --libs libdrm) -lpthread -ldl -lm -o target/prime-client
+python3 tests/prime-wire.py --disposable-vm
+```
+
+Add `--capture` to hold each frame for three seconds for host screenshots.
+The test sets `X12_PRIME=virtio` only for its server. Use only with trusted
+local clients. One fullscreen window at 1:1 with a software fallback is
+required. Keyboard and pointer devices must be absent from the server
+command line. Ordinary sessions keep the existing software path.
 
 For the opt-in test use a root SSH session in a disposable bochs-drm
 guest with debugfs mounted, card0 at 1280x800, 800x600 available, tty1
@@ -217,7 +260,8 @@ the VT and reopens the path on return. Movement and the left button work.
 Devices reporting keyboard keys are rejected. Keyboard input still goes
 to the text console. Do not type into the VM while this server runs.
 Event loss or failed VT reacquisition can end the session.
-Seat authorization and wheel scrolling are pending.
+The optional input state profile exposes horizontal and vertical wheel
+steps. Seat authorization is pending.
 
 To run the automated test with a temporary virtual pointer, load the
 uinput module in the disposable guest, ensure /dev/uinput is writable,
@@ -235,6 +279,9 @@ the underlying console. There is no seat authorization yet.
 
 Click a window subscribed to `X12_MASK_KEYBOARD` to focus it. The client
 receives Linux key codes and press, Shift, Ctrl and repeat flags.
+Negotiate `X12_CAP_INPUT_STATE` alongside `X12_CAP_INPUT` and add
+`X12_MASK_STATE` to the subscription to receive [key and left-button
+releases, hover and scrolling](protocol/draft-0.2.md#input-transitions).
 The hello example does not subscribe to input.
 Ctrl+Alt+F1 through F10 request a VT switch. Ctrl+Alt+Esc stops the server.
 Switching away closes both devices and clears modifiers. On return the
@@ -428,7 +475,10 @@ an input source x12_next_event can wait indefinitely.
 For headless tests, append --input-stdin to the --listen command.
 The server operator can type `press 30 40`, `release` or `space` on separate
 lines. Pointer commands use physical output pixels. Applications receive
-window-local logical coordinates. See [input selection](protocol/draft-0.2.md)
+window-local logical coordinates. Use `move 30 40` for pointer motion and
+`wheel 30 40 0 -1` for one downward step at that location. Send
+`key 30 1`, `key 30 9`, then `key 30 0` to simulate a press, repeat
+and release of Linux KEY_A. See [input selection](protocol/draft-0.2.md)
 for masks and focus rules.
 
 ## Source layout

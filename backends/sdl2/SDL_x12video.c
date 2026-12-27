@@ -7,12 +7,14 @@
 #include "x12.h"
 
 typedef struct {
-    X12 *client;
-    SDL_Window *window;
     X12Surface surface;
     Uint8 *pixels;
-    Uint32 num, den, features;
     int pitch, height;
+} X12Window;
+
+typedef struct {
+    X12 *client;
+    Uint32 num, den, features;
     SDL_bool text, lost;
 } X12Video;
 
@@ -34,86 +36,99 @@ static int video_init(_THIS)
     return 0;
 }
 
-static int prepare(X12Video *v, int w, int h)
+static int prepare(X12Video *v, SDL_Window *win, int w, int h)
 {
-    SDL_bool dense = (v->window->flags & SDL_WINDOW_ALLOW_HIGHDPI) != 0;
+    X12Window *d = win->driverdata;
+    SDL_bool dense = (win->flags & SDL_WINDOW_ALLOW_HIGHDPI) != 0;
     int rc = x12_prepare_surface(v->client, 1, w, h, dense ? v->num : 1,
-                                 dense ? v->den : 1, &v->surface);
+                                 dense ? v->den : 1, &d->surface);
     return rc ? SDL_SetError("X12: backing image error %d", rc) : 0;
 }
 
-static int subscribe(X12Video *v)
+static int subscribe(X12Video *v, SDL_Window *w)
 {
     Uint32 mask = X12_MASK_CLICK | X12_MASK_KEYBOARD | X12_MASK_DRAG;
-    if (v->window->flags & SDL_WINDOW_RESIZABLE) mask |= X12_MASK_RESIZE;
+    if (v->features & X12_CAP_INPUT_STATE) mask |= X12_MASK_STATE;
+    if (w->flags & SDL_WINDOW_RESIZABLE) mask |= X12_MASK_RESIZE;
     if (v->text && (v->features & X12_CAP_TEXT)) mask |= X12_MASK_TEXT;
-    return x12_subscribe(v->client, v->window->id, mask);
+    return x12_subscribe(v->client, w->id, mask);
 }
 
 static int create_window(_THIS, SDL_Window *w)
 {
     X12Video *v = _this->driverdata;
-    if (v->window) return SDL_SetError("X12: one SDL window per connection");
-    if (x12_create_window_at(v->client, w->id, w->x, w->y, w->w, w->h))
+    X12Window *d = SDL_calloc(1, sizeof(*d));
+    if (!d) return SDL_OutOfMemory();
+    if (x12_create_window_at(v->client, w->id, w->x, w->y, w->w, w->h)) {
+        SDL_free(d);
         return SDL_SetError("X12: window creation failed");
-    v->window = w;
-    if (subscribe(v)) return SDL_SetError("X12: input subscription failed");
-    return prepare(v, w->w, w->h);
+    }
+    w->driverdata = d;
+    if (subscribe(v, w)) return SDL_SetError("X12: input subscription failed");
+    return prepare(v, w, w->w, w->h);
 }
 
 static void destroy_window(_THIS, SDL_Window *w)
 {
     X12Video *v = _this->driverdata;
-    if (v->window != w) return;
+    X12Window *d = w->driverdata;
+    if (!d) return;
     x12_destroy_window(v->client, w->id);
-    if (v->surface.image) x12_destroy_image(v->client, 1);
-    SDL_zero(v->surface);
-    v->window = NULL;
+    SDL_free(d->pixels);
+    SDL_free(d);
+    w->driverdata = NULL;
 }
 
 static void pixel_size(_THIS, SDL_Window *w, int *width, int *height)
 {
-    X12Video *v = _this->driverdata;
-    *width = v->window == w ? (int)v->surface.pixel_width : w->w;
-    *height = v->window == w ? (int)v->surface.pixel_height : w->h;
+    X12Window *d = w->driverdata;
+    (void)_this;
+    *width = d ? (int)d->surface.pixel_width : w->w;
+    *height = d ? (int)d->surface.pixel_height : w->h;
 }
 
 static void destroy_fb(_THIS, SDL_Window *w)
 {
-    X12Video *v = _this->driverdata;
-    if (v->window == w) {
-        SDL_free(v->pixels);
-        v->pixels = NULL;
+    X12Window *d = w->driverdata;
+    (void)_this;
+    if (d) {
+        SDL_free(d->pixels);
+        d->pixels = NULL;
     }
 }
 
 static int create_fb(_THIS, SDL_Window *w, Uint32 *format, void **pixels, int *pitch)
 {
     X12Video *v = _this->driverdata;
-    if (w != v->window || v->lost) return SDL_SetError("X12: no active window");
+    X12Window *d = w->driverdata;
+    if (!d || v->lost) return SDL_SetError("X12: no active window");
     destroy_fb(_this, w);
-    v->pitch = 4 * v->surface.pixel_width;
-    v->height = v->surface.pixel_height;
-    v->pixels = SDL_calloc(v->height, v->pitch);
-    if (!v->pixels) return SDL_OutOfMemory();
+    d->pitch = 4 * d->surface.pixel_width;
+    d->height = d->surface.pixel_height;
+    d->pixels = SDL_calloc(d->height, d->pitch);
+    if (!d->pixels) return SDL_OutOfMemory();
     *format = SDL_PIXELFORMAT_RGB888;
-    *pixels = v->pixels;
-    *pitch = v->pitch;
+    *pixels = d->pixels;
+    *pitch = d->pitch;
     return 0;
 }
 
 static int update_fb(_THIS, SDL_Window *w, const SDL_Rect *rects, int count)
 {
+    X12Window *d = w->driverdata;
     X12Video *v = _this->driverdata;
-    X12Surface *s = &v->surface;
+    X12Surface *s;
     int rc;
     (void)rects;
     (void)count;
-    if (w != v->window || !v->pixels || v->lost ||
-        v->pitch != (int)s->pixel_width * 4 || v->height != (int)s->pixel_height)
+    if (!d || !d->pixels || v->lost) return SDL_SetError("X12: no framebuffer");
+    /* Present retains a snapshot. Restore the shared staging image before a full upload. */
+    s = &d->surface;
+    if (prepare(v, w, s->width, s->height)) return -1;
+    if (d->pitch != (int)s->pixel_width * 4 || d->height != (int)s->pixel_height)
         return SDL_SetError("X12: stale framebuffer");
     rc = x12_upload32(v->client, 1, 0, 0, s->pixel_width, s->pixel_height,
-                      X12_XRGB8888, v->pitch, v->pixels, (size_t)v->pitch * v->height);
+                      X12_XRGB8888, d->pitch, d->pixels, (size_t)d->pitch * d->height);
     if (!rc) rc = x12_present_surface(v->client, w->id, s);
     return rc ? SDL_SetError("X12: presentation error %d", rc) : 0;
 }
@@ -143,7 +158,7 @@ static void text_event(X12Video *v, X12Event e)
 static void pump(_THIS)
 {
     X12Video *v = _this->driverdata;
-    SDL_Window *w = v->window;
+    SDL_Window *w;
     X12Event e;
     int n;
     if (v->lost) return;
@@ -152,21 +167,31 @@ static void pump(_THIS)
         if (rc == X12_AGAIN) return;
         if (rc) goto lost;
         if (e.type == X12_OUTPUT_SCALE_CHANGED) {
-            Uint32 size[4], before = v->surface.scale;
+            Uint32 size[4];
             v->num = e.a;
             v->den = e.b;
             if (x12_get_display(v->client, size)) goto lost;
             _this->displays[0].current_mode.w = size[0];
             _this->displays[0].current_mode.h = size[1];
-            if (w && (w->flags & SDL_WINDOW_ALLOW_HIGHDPI)) {
-                if (prepare(v, w->w, w->h)) goto lost;
-                if (before != v->surface.scale) SDL_OnWindowResized(w);
+            for (w = _this->windows; w; w = w->next) {
+                X12Window *d = w->driverdata;
+                Uint32 before;
+                if (!d || w->is_destroying || !(w->flags & SDL_WINDOW_ALLOW_HIGHDPI)) continue;
+                before = d->surface.scale;
+                if (prepare(v, w, w->w, w->h)) goto lost;
+                if (before != d->surface.scale) SDL_OnWindowResized(w);
             }
             continue;
         }
         /* Replies can queue input for a window that has since closed. */
-        if (!w || e.window != w->id) continue;
+        w = SDL_GetWindowFromID(e.window);
+        if (!w || !w->driverdata || w->is_destroying) continue;
         switch (e.type) {
+        case X12_WHEEL:
+            SDL_SendMouseWheel(w, 0, (Sint32)e.a, (Sint32)e.b, SDL_MOUSEWHEEL_NORMAL);
+            break;
+        case X12_HOVER:
+        case X12_LEFT_UP:
         case X12_CLICK:
         case X12_DRAG:
             SDL_SetMouseFocus(w);
@@ -174,14 +199,22 @@ static void pump(_THIS)
             if (e.type == X12_CLICK) {
                 SDL_SetKeyboardFocus(w);
                 SDL_SendMouseButton(w, 0, SDL_PRESSED, SDL_BUTTON_LEFT);
+                if (!(v->features & X12_CAP_INPUT_STATE))
+                    SDL_SendMouseButton(w, 0, SDL_RELEASED, SDL_BUTTON_LEFT);
+            } else if (e.type == X12_LEFT_UP) {
                 SDL_SendMouseButton(w, 0, SDL_RELEASED, SDL_BUTTON_LEFT);
             }
             break;
+        case X12_KEY_UP:
         case X12_KEY:
             if (e.a < SDL_arraysize(linux_scancode_table)) {
                 SDL_Scancode k = linux_scancode_table[e.a];
-                SDL_SetKeyboardFocus(w);
+                if (e.type == X12_KEY) SDL_SetKeyboardFocus(w);
                 if (k != SDL_SCANCODE_UNKNOWN) {
+                    if (v->features & X12_CAP_INPUT_STATE) {
+                        SDL_SendKeyboardKey(e.type == X12_KEY ? SDL_PRESSED : SDL_RELEASED, k);
+                        break;
+                    }
                     SDL_SetModState((SDL_Keymod)(((e.b & 2) ? KMOD_LSHIFT : 0) |
                                                  ((e.b & 4) ? KMOD_LCTRL : 0)));
                     SDL_SendKeyboardKey(SDL_PRESSED, k);
@@ -193,10 +226,10 @@ static void pump(_THIS)
         case X12_TEXT_PREEDIT:
         case X12_TEXT_COMMIT:
         case X12_TEXT_CANCEL:
-            text_event(v, e);
+            if (SDL_GetKeyboardFocus() == w) text_event(v, e);
             break;
         case X12_RESIZE:
-            if (prepare(v, e.a, e.b)) goto lost;
+            if (prepare(v, w, e.a, e.b)) goto lost;
             SDL_SendWindowEvent(w, SDL_WINDOWEVENT_RESIZED, e.a, e.b);
             break;
         case X12_CLOSE:
@@ -210,24 +243,56 @@ lost:
     SDL_SendQuit();
 }
 
-static void set_text(X12Video *v, SDL_bool enabled)
+static void set_text(_THIS, SDL_bool enabled)
 {
+    X12Video *v = _this->driverdata;
+    SDL_Window *w;
     if (v->text == enabled) return;
     v->text = enabled;
-    if (v->window && !v->window->is_destroying && subscribe(v))
-        SDL_SetError("X12: text subscription failed");
+    for (w = _this->windows; w; w = w->next) {
+        if (w->driverdata && !w->is_destroying && subscribe(v, w))
+            SDL_SetError("X12: text subscription failed");
+    }
 }
 
-static void start_text(_THIS) { set_text(_this->driverdata, SDL_TRUE); }
-static void stop_text(_THIS) { set_text(_this->driverdata, SDL_FALSE); }
+static void start_text(_THIS) { set_text(_this, SDL_TRUE); }
+static void stop_text(_THIS) { set_text(_this, SDL_FALSE); }
 static void video_quit(_THIS) { (void)_this; }
 static void delete_device(SDL_VideoDevice *device)
 {
     X12Video *v = device->driverdata;
     x12_close(v->client);
-    SDL_free(v->pixels);
     SDL_free(v);
     SDL_free(device);
+}
+
+static int set_clipboard(_THIS, const char *text)
+{
+    X12Video *v = _this->driverdata;
+    int rc = x12_set_clipboard(v->client, text);
+    return rc ? SDL_SetError("X12: clipboard write error %d", rc) : 0;
+}
+
+static char *get_clipboard(_THIS)
+{
+    X12Video *v = _this->driverdata;
+    char *text = SDL_malloc(X12_CLIPBOARD_LIMIT + 1);
+    int rc;
+    if (!text) {
+        SDL_OutOfMemory();
+        return NULL;
+    }
+    rc = x12_get_clipboard(v->client, text, X12_CLIPBOARD_LIMIT + 1);
+    if (rc) SDL_SetError("X12: clipboard read error %d", rc);
+    return text;
+}
+
+static SDL_bool has_clipboard(_THIS)
+{
+    char *text = get_clipboard(_this);
+    SDL_bool result = text && *text ? SDL_TRUE : SDL_FALSE;
+    SDL_free(text);
+    return result;
 }
 
 static SDL_VideoDevice *create_device(void)
@@ -246,13 +311,19 @@ static SDL_VideoDevice *create_device(void)
     }
     d->driverdata = v;
     v->client = x12_connect_v02(path, X12_CAP_SCALE | X12_CAP_INPUT | X12_CAP_PIXELS32,
-                               X12_CAP_TEXT | X12_CAP_LIVE_SCALE | X12_CAP_REUSE_RGB, &v->features);
+                               X12_CAP_TEXT | X12_CAP_LIVE_SCALE | X12_CAP_REUSE_RGB |
+                               X12_CAP_INPUT_STATE | X12_CAP_CLIPBOARD, &v->features);
     if (!v->client) {
         delete_device(d);
         SDL_SetError("X12: cannot connect to %s", path);
         return NULL;
     }
     d->VideoInit = video_init;
+    if (v->features & X12_CAP_CLIPBOARD) {
+        d->SetClipboardText = set_clipboard;
+        d->GetClipboardText = get_clipboard;
+        d->HasClipboardText = has_clipboard;
+    }
     d->VideoQuit = video_quit;
     d->CreateSDLWindow = create_window;
     d->DestroyWindow = destroy_window;

@@ -16,6 +16,18 @@ extern "C" {
 /* Draft 0.1. Use each connection from one thread at a time.
  * Constructors return NULL on failure. Close the handle once. */
 typedef struct X12 X12;
+/** Negotiate INPUT and CLIPBOARD. Only the focused connection can read
+ * or write. Pass NUL-terminated UTF-8, with an empty string to clear.
+ * Get writes a terminated string. Capacity includes the final NUL.
+ * Error 3 means insufficient space. Error 4 means no focus. */
+enum { X12_CAP_CLIPBOARD=32768, X12_CLIPBOARD_LIMIT=16384 };
+int32_t x12_set_clipboard(X12 *, const char *text);
+int32_t x12_get_clipboard(X12 *, char *out, size_t capacity);
+/** Require INPUT and INPUT_STATE. Add MASK_STATE to CLICK and KEYBOARD.
+ * KEY_UP carries code and modifiers. LEFT_UP and HOVER use logical x/y.
+ * WHEEL carries signed horizontal and vertical steps in a and b. */
+enum { X12_CAP_INPUT_STATE=16384, X12_MASK_STATE=128 };
+enum { X12_KEY_UP=14, X12_LEFT_UP=15, X12_HOVER=16, X12_WHEEL=17 };
 /** Require INPUT and TEXT and subscribe to MASK_TEXT on a focused window. */
 enum { X12_CAP_TEXT=8192, X12_MASK_TEXT=64 };
 /** Preedit a/b are UTF-8 byte offsets of anchor/cursor. Commit ends preedit. */
@@ -61,6 +73,22 @@ int x12_queue_present_scaled(X12 *, uint32_t window, uint32_t image, uint32_t co
 /** Only the caller's own surfaces contribute to this physical pixel. */
 int x12_read_output_pixel(X12 *, uint32_t x, uint32_t y, uint32_t *out);
 enum { X12_CAP_PIXELS32=256, X12_XRGB8888=1, X12_ARGB8888=2 };
+enum { X12_CAP_DMA_SYSTEM=65536 };
+#if defined(__linux__) && defined(__x86_64__)
+enum { X12_CAP_PRIME=131072 };
+/** Experimental fullscreen VirtIO scanout. Present a software fallback first.
+ * Borrow fd for this call. Keep storage immutable until the NEXT successful
+ * replacement or end. A failed call does not authorize reuse. */
+int x12_prime_flip(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height, uint32_t pitch);
+int x12_prime_end(X12 *, uint32_t window);
+/** Requires PIXELS32 and DMA_SYSTEM on a local Unix socket. Snapshot a
+ * complete linear system-heap DMA-BUF into an existing image. Offset and
+ * stride are byte counts, modifier must be zero. Caller owns fd. Complete
+ * producer writes first and do not reuse storage until the reply. On error
+ * 1, supply a CPU-readable linear copy to x12_upload32 instead. */
+int x12_import_dma_system(X12 *, uint32_t image, uint32_t format, int fd,
+                          uint64_t offset, uint64_t stride, uint64_t modifier);
+#endif
 /** Requires X12_CAP_PIXELS32. Bytes B,G,R,X (ignored X) or B,G,R,A
  * (straight alpha). Stride and length are bytes. Keep the allocation
  * live until return. Initialize all four pixel bytes, including X (use 0).

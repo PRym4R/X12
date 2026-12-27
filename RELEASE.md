@@ -20,7 +20,7 @@ sha256sum -c SHA256SUMS
 sh tools/check.sh
 ```
 
-The check runs Rust tests and thirteen integration suites, renders a PNG and
+The check runs Rust tests and fourteen integration suites, renders a PNG and
 builds release artifacts. The approval expiry test waits 15 seconds.
 Find the server at `target/release/x12-server`, the client library at
 `target/release/libx12.a` and the snapshot at `target/display.png`.
@@ -46,8 +46,11 @@ archive with the tested Python and zlib, not to compiled binaries.
   Avoid running untrusted helpers. No production desktop security claim.
 - Connection setup remains synchronous. See [batching limits](docs/PERFORMANCE.md).
   The editor and manager examples are test fixtures. The optional
-  [SDL2 driver](docs/SDL2.md) requires relinking and supports one software
-  window per process. GPU acceleration and X11 compatibility remain open.
+  [SDL2 driver](docs/SDL2.md) requires relinking and supports multiple
+  software windows per process and the focused UTF-8 clipboard.
+- [VirtIO direct scanout](protocol/draft-0.2.md#virtio-direct-scanout) is an
+  opt-in KMS experiment for trusted local clients. GPU rendering, explicit
+  fences and X11 compatibility remain open.
 
 ## Maintainer handoff
 

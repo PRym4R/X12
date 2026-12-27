@@ -65,6 +65,12 @@ Use the same arguments to uninstall. Only the server, x12-info, static library,
 header and pkg-config file are installed. Run `make test` for the offline
 suite and `sh tests/install.sh` for a staged installation check.
 
+Run `sh tests/package-install.sh` to build a source ZIP and verify it
+in a fresh temporary directory. This checks SHA-256 sums, builds offline,
+installs into a temporary root, links the example through pkg-config and
+runs it against the installed server. The example verifies the center
+pixel before the test uninstalls the files. No root access is required.
+
 ## Integer-density surfaces
 
 Negotiate `X12_CAP_SCALE` and request `X12_CAP_LIVE_SCALE` for notifications.

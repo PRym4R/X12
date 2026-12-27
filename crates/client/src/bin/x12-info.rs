@@ -30,6 +30,10 @@ fn main() -> Result<(), String> {
         (x12_wire::CAP_SCALE, "Surface scaling"),
         (x12_wire::CAP_LIVE_SCALE, "Output scale events"),
         (x12_wire::CAP_TEXT, "UTF-8 text input"),
+        (x12_wire::CAP_INPUT_STATE, "Input transitions"),
+        (x12_wire::CAP_CLIPBOARD, "UTF-8 clipboard"),
+        (x12_wire::CAP_DMA_SYSTEM, "System DMA-BUF snapshot"),
+        (x12_wire::CAP_PRIME, "VirtIO direct scanout"),
         (x12_wire::CAP_DAMAGE, "Buffer damage"),
         (x12_wire::CAP_QUEUE_DEPTH, "KMS queue depth"),
     ];

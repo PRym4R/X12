@@ -289,11 +289,19 @@ impl Client {
         if extended && f.minor & x12_wire::OPTIONAL_EVENT != 0 {
             return Ok(None);
         }
-        if !matches!(f.minor, 1..=5) || f.data.len() < 12 || (!extended && f.data.len() != 12) {
+        let state_event = matches!(
+            f.minor,
+            x12_wire::KEY_UP | x12_wire::LEFT_UP | x12_wire::HOVER | x12_wire::WHEEL
+        ) && self.capabilities().unwrap_or_default() & x12_wire::CAP_INPUT_STATE
+            != 0;
+        if (!matches!(f.minor, 1..=5) && !state_event)
+            || f.data.len() < 12
+            || (!extended && f.data.len() != 12)
+        {
             return Err(-1);
         }
         Ok(Some(Event {
-            kind: f.minor as u32,
+            kind: f.minor as u32 + if state_event { 8 } else { 0 },
             window: word(&f.data),
             a: word(&f.data[4..]),
             b: word(&f.data[8..]),
@@ -375,6 +383,19 @@ impl Client {
         }
         Ok(reply)
     }
+    pub fn set_clipboard(&mut self, text: &str) -> Result<(), i32> {
+        if !x12_wire::valid_clipboard(text.as_bytes()) {
+            return Err(2);
+        }
+        self.call_bytes(x12_wire::SET_CLIPBOARD, text.as_bytes().to_vec(), 0)
+            .map(|_| ())
+    }
+
+    pub fn clipboard(&mut self) -> Result<String, i32> {
+        let data = self.call_bytes(x12_wire::GET_CLIPBOARD, Vec::new(), 0)?;
+        String::from_utf8(data).map_err(|_| -1)
+    }
+
     fn call_bytes(&mut self, op: u16, data: Vec<u8>, size: usize) -> Result<Vec<u8>, i32> {
         self.call_transport(op, data, size, None)
     }
@@ -439,7 +460,9 @@ impl Client {
             }
             self.seq = seq;
             match f.kind {
-                1 if f.data.len() == size => {
+                1 if (op == x12_wire::GET_CLIPBOARD && x12_wire::valid_clipboard(&f.data))
+                    || (op != x12_wire::GET_CLIPBOARD && f.data.len() == size) =>
+                {
                     self.failed = false;
                     return Ok(f.data);
                 }

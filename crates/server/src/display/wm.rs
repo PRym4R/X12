@@ -1,6 +1,7 @@
 use super::{Display, Size};
 use std::{collections::HashMap, sync::mpsc::SyncSender};
 use x12_wire::Frame;
+use x12_wire::{HOVER, KEY_UP, LEFT_UP, MASK_STATE, WHEEL};
 
 type Target = (u32, u32);
 
@@ -28,6 +29,8 @@ pub(crate) struct Policy {
     pub(super) focus: Option<Target>,
     dragging: bool,
     pub(super) tracking: bool,
+    held: std::collections::BTreeSet<u32>,
+    pressed: Option<(Target, u32, u32)>,
     pub(super) corner: Option<(i32, i32)>,
     pub(super) outputs: HashMap<u32, SyncSender<Frame>>,
     pub(super) composing: bool,
@@ -38,6 +41,38 @@ pub(crate) struct Policy {
 }
 
 impl Policy {
+    pub(crate) fn reset_keys(&mut self) {
+        self.cancel_text();
+        if let Some(target) = self.focus {
+            for code in std::mem::take(&mut self.held) {
+                self.emit(target, KEY_UP, code, 0);
+            }
+        }
+    }
+    fn release_button(&mut self) {
+        if let Some((target, x, y)) = self.pressed.take() {
+            self.emit(target, LEFT_UP, x, y);
+        }
+    }
+    pub(super) fn set_focus(&mut self, target: Option<Target>) {
+        if self.focus != target {
+            self.reset_keys();
+            self.release_button();
+            self.focus = target;
+        }
+    }
+    pub(super) fn update_subscription(&mut self, target: Target, mask: u32) {
+        if self.focus == Some(target) && mask & (MASK_STATE | 8) != (MASK_STATE | 8) {
+            if !self.held.is_empty() {
+                self.reset_keys();
+            }
+        }
+        if self.pressed.is_some_and(|p| p.0 == target)
+            && mask & (MASK_STATE | 1) != (MASK_STATE | 1)
+        {
+            self.release_button();
+        }
+    }
     pub(super) fn scale_changed(&self, n: u32, d: u32) {
         for &owner in &self.scale_watchers {
             if let Some(tx) = self.outputs.get(&owner) {
@@ -95,6 +130,12 @@ impl Policy {
         self.outputs.insert(owner, tx);
     }
     pub(super) fn forget(&mut self, owner: u32, id: Option<u32>) {
+        if self
+            .pressed
+            .is_some_and(|((o, w), _, _)| o == owner && id.is_none_or(|i| i == w))
+        {
+            self.release_button();
+        }
         if id.is_none() {
             self.scale_watchers.remove(&owner);
             self.outputs.remove(&owner);
@@ -229,12 +270,17 @@ impl Display {
     }
     pub fn apply_press(&mut self, x: u32, y: u32, hit: Option<Hit>, action: [u32; 3]) {
         self.wm.corner = None;
-        self.wm.set_focus(None);
+        self.wm.release_button();
+        self.wm.cancel_text();
         self.wm.dragging = false;
         self.wm.tracking = false;
-        let Some(hit) = hit else { return };
+        let Some(hit) = hit else {
+            self.wm.set_focus(None);
+            return;
+        };
         // Never deliver a delayed decision to a replacement window.
         if self.hit(x, y) != Some(hit) || !hit.valid(action) {
+            self.wm.set_focus(None);
             return;
         }
         let [owner, id, _, _, _, _, lx, ly, title, _, _] = hit.fields;
@@ -247,9 +293,7 @@ impl Display {
         let [flags, left, top] = action;
         win.x = left as i32;
         win.y = top as i32;
-        if flags & 1 != 0 {
-            self.wm.set_focus(Some((owner, id)));
-        }
+        self.wm.set_focus((flags & 1 != 0).then_some((owner, id)));
         self.wm.dragging = flags & 4 != 0;
         let grip = self.wm.geometry.grip;
         if !self.wm.unmanaged
@@ -268,6 +312,9 @@ impl Display {
             }
         } else if ly >= title && win.mask & 1 != 0 {
             let sent = self.wm.emit((owner, id), 1, lx, ly);
+            if sent && win.mask & MASK_STATE != 0 {
+                self.wm.pressed = Some(((owner, id), lx, ly));
+            }
             self.wm.tracking = sent && flags & 1 != 0 && win.mask & 16 != 0;
         }
         if flags & 2 != 0 {
@@ -317,11 +364,32 @@ impl Display {
         }
     }
     pub fn cancel_drag(&mut self) {
+        self.wm.release_button();
         self.wm.dragging = false;
         self.wm.tracking = false;
         self.wm.corner = None;
     }
-    pub fn pointer_motion(&self, x: u32, y: u32) {
+    fn pointer_target(&self, x: u32, y: u32) -> Option<(Target, u32, u32)> {
+        let [owner, id, _, _, _, _, lx, ly, title, _, _] = self.hit(x, y)?.fields;
+        let w = self.stack.iter().find(|w| (w.owner, w.id) == (owner, id))?;
+        (ly >= title && w.mask & MASK_STATE != 0).then_some(((owner, id), lx, ly))
+    }
+    pub fn wheel(&self, x: u32, y: u32, dx: i32, dy: i32) {
+        if let Some((target, _, _)) = self.pointer_target(x, y) {
+            self.wm.emit(target, WHEEL, dx as u32, dy as u32);
+        }
+    }
+    pub fn pointer_motion(&mut self, x: u32, y: u32) {
+        if let Some((target, lx, ly)) = &mut self.wm.pressed {
+            if let Some(w) = self.stack.iter().find(|w| (w.owner, w.id) == *target) {
+                *lx = (i64::from(x) - i64::from(w.x)).clamp(0, i64::from(w.w - 1)) as u32;
+                *ly = (i64::from(y) - i64::from(w.y)).clamp(0, i64::from(w.h - 1)) as u32;
+            }
+        } else if !self.wm.tracking && !self.wm.dragging && self.wm.corner.is_none() {
+            if let Some((target, lx, ly)) = self.pointer_target(x, y) {
+                self.wm.emit(target, HOVER, lx, ly);
+            }
+        }
         if !self.wm.tracking {
             return;
         }
@@ -339,6 +407,7 @@ impl Display {
         }
     }
     pub fn release(&mut self) {
+        self.wm.release_button();
         self.wm.dragging = false;
         self.wm.tracking = false;
         if let Some((dx, dy)) = self.wm.corner.take() {
@@ -377,6 +446,25 @@ impl Display {
             return false;
         };
         let raw = win.mask & 8 != 0;
+        let paired = raw && win.mask & MASK_STATE != 0;
+        if state & 1 == 0 {
+            if paired && self.wm.held.remove(&code) {
+                self.wm.emit(target, KEY_UP, code, state & 6);
+            }
+            return paired;
+        }
+        if matches!(code, 42 | 54 | 29 | 97 | 56 | 100) && !paired {
+            return false;
+        }
+        if paired {
+            if state & 8 != 0 {
+                if !self.wm.held.contains(&code) {
+                    return true;
+                }
+            } else if !self.wm.held.insert(code) {
+                return true;
+            }
+        }
         if raw {
             self.wm.emit(target, 2, code, state);
         }

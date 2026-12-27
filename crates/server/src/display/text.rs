@@ -3,13 +3,6 @@ use super::wm::Policy;
 use x12_wire::Frame;
 
 impl Policy {
-    pub(super) fn set_focus(&mut self, target: Option<(u32, u32)>) {
-        if self.focus != target {
-            self.cancel_text();
-            self.focus = target;
-        }
-    }
-
     fn text(&self, minor: u16, text: &str) {
         let Some((owner, window)) = self.focus else {
             return;

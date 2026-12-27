@@ -198,7 +198,7 @@ pub fn read(
             break;
         };
         match event {
-            (2, 0 | 1, _) | (1, 272, _) if !source.keyboard => events.push(event),
+            (2, 0 | 1 | 6 | 8, _) | (1, 272, _) if !source.keyboard => events.push(event),
             (1, 1..=255, 0..=2) if source.keyboard => events.push(event),
             _ => {}
         }

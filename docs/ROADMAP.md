@@ -74,14 +74,30 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
   [X12](SDL2.md). Check all 64 squares on fbdev, focus and Escape.
   A second SDL-only probe checks UTF-8 input, pointer coordinates, resize,
   backing density changes and shutdown. Both use a private static SDL build.
-- [ ] Extend SDL input with real button and key releases and hover motion.
-  Support more than one window per process.
-- [ ] Add UTF-8 clipboard transfers and a packaged Linux installation test.
+- [x] Forward real left-button and keyboard releases, held input, hover
+  motion and signed wheel steps to SDL. Check focus loss and drag capture.
+- [x] Support multiple SDL software windows on one connection. Verify focus,
+  mixed backing densities, independent close and simultaneous fbdev output.
+- [x] Transfer UTF-8 clipboard text between focused sessions and SDL processes.
+- [x] [Test the source ZIP](../tests/package-install.sh) on Linux. Verify checksums,
+  offline build, staged install, installed server and C client, then uninstall.
 
 ### 4a. GPU buffer transport
 
-- [ ] Import dma-buf with format, plane and modifier validation. Test
-  unsupported imports with software fallback.
+- [x] [Snapshot a system-heap DMA-BUF](../protocol/draft-0.2.md#system-heap-dma-buf-snapshot)
+  via a Unix socket. Check one linear plane, format, modifier, offset,
+  stride and software fallback in [the DMA test](../tests/dma.py).
+- [x] [Flip two native VirtIO GPU DMA-BUFs](../tests/prime.c) through the
+  KMS backend, then return to both software buffers and restore the CRTC.
+  This backend test bypasses the client protocol.
+- [x] [Drive fullscreen VirtIO scanout from a separate C client](../tests/prime-wire.py)
+  over the Unix socket. Verify replacement, explicit return to composition
+  and disconnect. This requires an opt-in server and client.
+- [ ] Automatically select scanout or composition and notify clients of
+  release when eligibility changes. Handle cursor planes and overlapping windows.
+- [ ] Import GPU-exported DMA-BUFs into a rendering device without a CPU
+  copy. Negotiate supported formats and modifiers and retain the buffer
+  until the device finishes reading it.
 - [ ] Implement explicit acquire and release synchronization. A delayed
   fence must not block unrelated clients or permit premature reuse.
 - [ ] Validate EGL and Vulkan WSI separately with real clients.

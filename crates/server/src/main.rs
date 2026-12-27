@@ -2,6 +2,8 @@
 mod demo;
 mod display;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod dma;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod evdev;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod fbdev;
@@ -11,6 +13,8 @@ mod local;
 mod manager;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod output;
+#[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+mod prime;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod vt;
 use std::sync::{Arc, Mutex};
@@ -438,7 +442,13 @@ fn serve_transport(
     let shm = 0;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let shm = if socket.is_some() {
-        x12_wire::CAP_SHM_RGB | x12_wire::CAP_REUSE_RGB
+        let mut local = x12_wire::CAP_SHM_RGB | x12_wire::CAP_REUSE_RGB;
+        local |= dma::capability();
+        #[cfg(feature = "kms")]
+        if kms && session.display.lock().unwrap().prime.is_some() {
+            local |= x12_wire::CAP_PRIME;
+        }
+        local
     } else {
         shm
     };
@@ -458,7 +468,11 @@ fn serve_transport(
             && (f.major != 0
                 || !matches!(
                     f.minor,
-                    x12_wire::SHM_RGB | x12_wire::BIND_RGB | x12_wire::BIND32
+                    x12_wire::SHM_RGB
+                        | x12_wire::BIND_RGB
+                        | x12_wire::BIND32
+                        | x12_wire::IMPORT_DMA
+                        | x12_wire::PRIME_FLIP
                 ))
         {
             return Err(io::ErrorKind::InvalidData.into());
@@ -468,6 +482,7 @@ fn serve_transport(
         }
         let mut feedback = None;
         let mut abort_session = false;
+        let mut byte_reply = None;
         let result = if last == 0 {
             if (f.major, f.minor) != (0, 0) {
                 return Err(io::ErrorKind::InvalidData.into());
@@ -498,7 +513,10 @@ fn serve_transport(
                             0
                         }
                         | if port.is_some() {
-                            3 | x12_wire::CAP_EVENT_EXTENSIONS | x12_wire::CAP_TEXT
+                            3 | x12_wire::CAP_EVENT_EXTENSIONS
+                                | x12_wire::CAP_TEXT
+                                | x12_wire::CAP_INPUT_STATE
+                                | x12_wire::CAP_CLIPBOARD
                         } else {
                             1 | x12_wire::CAP_HEADLESS_PRESENT
                         };
@@ -531,6 +549,37 @@ fn serve_transport(
             Err(1)
         } else {
             match (negotiated, f.minor) {
+                #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+                (Some(bits), x12_wire::PRIME_FLIP | x12_wire::PRIME_END)
+                    if bits & x12_wire::CAP_PRIME != 0 =>
+                {
+                    prime::submit(&session, port.as_ref(), f.minor, &f.data, file)?
+                }
+                (_, x12_wire::PRIME_FLIP | x12_wire::PRIME_END) => Err(1),
+                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                (Some(bits), x12_wire::IMPORT_DMA)
+                    if bits & x12_wire::CAP_DMA_SYSTEM != 0
+                        && bits & x12_wire::CAP_PIXELS32 != 0 =>
+                {
+                    dma::import(image.as_mut(), &f.data, file)
+                }
+                (_, x12_wire::IMPORT_DMA) => Err(1),
+                (bits, x12_wire::SET_CLIPBOARD | x12_wire::GET_CLIPBOARD) => {
+                    let required = 2 | x12_wire::CAP_CLIPBOARD;
+                    if bits.unwrap_or_default() & required != required {
+                        Err(1)
+                    } else {
+                        session
+                            .display
+                            .lock()
+                            .unwrap()
+                            .clipboard(session.id, f.minor == x12_wire::SET_CLIPBOARD, &f.data)
+                            .map(|data| {
+                                byte_reply = Some(data);
+                                Vec::new()
+                            })
+                    }
+                }
                 (bits, x12_wire::SET_QUEUE_DEPTH) => {
                     let required = x12_wire::CAP_KMS_PRESENT | x12_wire::CAP_QUEUE_DEPTH;
                     if bits.unwrap_or_default() & required != required {
@@ -738,8 +787,12 @@ fn serve_transport(
                     Err(2)
                 }
                 (Some(bits), 11) => {
-                    let allowed = 31
-                        | if bits & x12_wire::CAP_TEXT != 0 {
+                    let allowed =
+                        31 | if bits & x12_wire::CAP_INPUT_STATE != 0 {
+                            x12_wire::MASK_STATE
+                        } else {
+                            0
+                        } | if bits & x12_wire::CAP_TEXT != 0 {
                             x12_wire::MASK_TEXT
                         } else {
                             0
@@ -806,7 +859,8 @@ fn serve_transport(
                 vec![code]
             }
         };
-        f.data = words.into_iter().flat_map(u32::to_be_bytes).collect();
+        f.data =
+            byte_reply.unwrap_or_else(|| words.into_iter().flat_map(u32::to_be_bytes).collect());
         f.time = start.elapsed().as_nanos() as u64;
         if let Some(port) = &port {
             if !kms_ack {

@@ -11,6 +11,7 @@ docs/QUICKSTART.md
 docs/SDL2.md
 examples/hello.c
 tests/install.sh
+tests/package-install.sh
 tools/demo.py
 tools/x12.pc.in
 Cargo.lock
@@ -42,6 +43,8 @@ crates/server/src/vt.rs
 crates/server/src/evdev.rs
 crates/server/src/local.rs
 crates/server/src/main.rs
+crates/server/src/dma.rs
+crates/server/src/prime.rs
 crates/server/src/manager.rs
 crates/wire/Cargo.toml
 crates/wire/src/lib.rs
@@ -85,6 +88,8 @@ tests/bench_rgb.sh
 tests/client.c
 tests/client.py
 tests/shm.py
+tests/dma.c
+tests/dma.py
 tests/scale.py
 tests/transport.py
 tests/conformance.py
@@ -93,6 +98,9 @@ tests/fbdev.py
 tests/input.py
 tests/info.py
 tests/kms.py
+tests/prime.c
+tests/prime-client.c
+tests/prime-wire.py
 tests/kms_ssh.mjs
 tests/isolation.py
 tests/live_display.mjs

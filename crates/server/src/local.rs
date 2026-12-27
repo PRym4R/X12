@@ -241,11 +241,27 @@ fn accept(
                         }
                     }
                     ["release"] => state.lock().unwrap().release(),
+                    ["move", x, y] => {
+                        if let (Ok(x), Ok(y)) = (x.parse(), y.parse()) {
+                            let mut d = state.lock().unwrap();
+                            let (x, y) = d.logical_point(x, y);
+                            d.pointer_motion(x, y);
+                        }
+                    }
+                    ["wheel", x, y, dx, dy] => {
+                        if let (Ok(x), Ok(y), Ok(dx), Ok(dy)) =
+                            (x.parse(), y.parse(), dx.parse(), dy.parse())
+                        {
+                            let d = state.lock().unwrap();
+                            let (x, y) = d.logical_point(x, y);
+                            d.wheel(x, y, dx, dy);
+                        }
+                    }
                     ["grow"] => state.lock().unwrap().resize_focus(32, 20),
                     ["shrink"] => state.lock().unwrap().resize_focus(-32, -20),
                     ["key", code, flags] => {
                         if let (Ok(code), Ok(flags)) = (code.parse::<u32>(), flags.parse::<u32>()) {
-                            if code < 256 && flags < 32 && flags & 1 != 0 {
+                            if (1..256).contains(&code) && flags < 32 && flags & 9 != 8 {
                                 state
                                     .lock()
                                     .unwrap()

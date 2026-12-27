@@ -102,6 +102,7 @@ pub mod kms {
         fn x12_kms_start(fd: i32, w: u32, h: u32, pitch: *mut u32) -> *mut c_void;
         fn x12_kms_stop(output: *mut c_void) -> i32;
         fn x12_kms_flip(output: *mut c_void) -> i32;
+        fn x12_kms_prime_flip(output: *mut c_void, fd: i32, pitch: u32) -> i32;
         fn x12_kms_copy(output: *mut c_void, offset: usize, bytes: *const u8, len: usize) -> i32;
     }
     pub struct Card {
@@ -148,6 +149,16 @@ pub mod kms {
                 }
             }
             Ok(())
+        }
+        pub fn prime(&mut self, file: &File, pitch: u32) -> io::Result<bool> {
+            let (_, ptr) = self.active.as_ref().ok_or(io::ErrorKind::NotConnected)?;
+            let error = unsafe { x12_kms_prime_flip(ptr.as_ptr(), file.as_raw_fd(), pitch) };
+            match error {
+                0 => Ok(true),
+                // ENODEV, EINVAL, ENOSYS and EOPNOTSUPP before submission.
+                19 | 22 | 38 | 95 => Ok(false),
+                _ => Err(io::Error::from_raw_os_error(error)),
+            }
         }
         pub fn flip(&mut self) -> io::Result<()> {
             let (_, ptr) = self.active.as_ref().ok_or(io::ErrorKind::NotConnected)?;

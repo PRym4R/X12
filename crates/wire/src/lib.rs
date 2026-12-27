@@ -7,6 +7,26 @@ pub const CAP_DAMAGE: u32 = 1024;
 pub const CAP_QUEUE_DEPTH: u32 = 2048;
 pub const CAP_LIVE_SCALE: u32 = 4096;
 pub const CAP_TEXT: u32 = 8192;
+pub const CAP_CLIPBOARD: u32 = 32768;
+pub const CAP_DMA_SYSTEM: u32 = 65536;
+pub const IMPORT_DMA: u16 = 30;
+pub const CAP_PRIME: u32 = 131072;
+pub const PRIME_FLIP: u16 = 31;
+pub const PRIME_END: u16 = 32;
+pub const SET_CLIPBOARD: u16 = 28;
+pub const GET_CLIPBOARD: u16 = 29;
+pub const CLIPBOARD_LIMIT: usize = 16384;
+
+pub fn valid_clipboard(data: &[u8]) -> bool {
+    data.len() <= CLIPBOARD_LIMIT && !data.contains(&0) && std::str::from_utf8(data).is_ok()
+}
+
+pub const CAP_INPUT_STATE: u32 = 16384;
+pub const MASK_STATE: u32 = 128;
+pub const KEY_UP: u16 = 6;
+pub const LEFT_UP: u16 = 7;
+pub const HOVER: u16 = 8;
+pub const WHEEL: u16 = 9;
 pub const MASK_TEXT: u32 = 64;
 pub const SET_QUEUE_DEPTH: u16 = 27;
 pub const PRESENT_DAMAGE: u16 = 25;

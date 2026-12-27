@@ -5,6 +5,70 @@ use std::os::{
 };
 
 impl Client {
+    /// Submit a complete, immutable VirtIO XRGB8888 scanout buffer.
+    /// Reuse only after a later successful replacement or prime_end.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prime_flip(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<(), i32> {
+        if self.socket.is_none()
+            || self.capabilities().unwrap_or_default() & x12_wire::CAP_PRIME == 0
+        {
+            return Err(1);
+        }
+        let data = [window, width, height, x12_wire::XRGB8888, pitch, 0, 0]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        self.call_transport(x12_wire::PRIME_FLIP, data, 0, Some(file))
+            .map(|_| ())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prime_end(&mut self, window: u32) -> Result<(), i32> {
+        if self.socket.is_none()
+            || self.capabilities().unwrap_or_default() & x12_wire::CAP_PRIME == 0
+        {
+            return Err(1);
+        }
+        self.call(x12_wire::PRIME_END, &[window], 0).map(|_| ())
+    }
+
+    /// The producer must finish writing before this call and keep the
+    /// system-heap buffer unchanged until the synchronous reply.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn import_dma_system(
+        &mut self,
+        image: u32,
+        format: u32,
+        file: &std::fs::File,
+        offset: u64,
+        stride: u64,
+        modifier: u64,
+    ) -> Result<(), i32> {
+        let required = x12_wire::CAP_DMA_SYSTEM | x12_wire::CAP_PIXELS32;
+        if self.capabilities().unwrap_or_default() & required != required || self.socket.is_none() {
+            return Err(1);
+        }
+        let (_, width, height) = self.image.filter(|v| v.0 == image).ok_or(4)?;
+        let mut data: Vec<u8> = [image, width, height, format, 1]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        data.extend(
+            [offset, stride, modifier]
+                .into_iter()
+                .flat_map(u64::to_be_bytes),
+        );
+        self.call_transport(x12_wire::IMPORT_DMA, data, 0, Some(file))
+            .map(|_| ())
+    }
+
     /// Supply a blocking stream with no other users of its file description.
     /// Connection setup is synchronous. None selects the legacy profile.
     pub fn open_unix(socket: UnixStream, offer: Option<(u32, u32)>) -> Result<Self, i32> {

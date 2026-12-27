@@ -16,6 +16,6 @@ jobs:
       - run: make test
       - run: cargo test --release --locked --offline -p x12-server -- --ignored --exact display::exhaustive_alpha
       - run: make docs
-      - run: sh tests/install.sh
+      - run: sh tests/package-install.sh
       - run: sudo apt-get install -y libdrm-dev
       - run: cargo build --locked --offline -p x12-server --features kms

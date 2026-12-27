@@ -67,8 +67,11 @@ struct Window {
 
 #[derive(Default)]
 pub struct Display {
+    clipboard: Option<(u32, Vec<u8>)>,
     pub(crate) output: Option<(Size, u32, u32)>,
     pub(crate) kms_feedback: bool,
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) prime: Option<std::sync::mpsc::SyncSender<super::prime::Request>>,
     pub(crate) waiting: Vec<Flip>,
     pub(crate) damage: Option<damage::Damage>,
     pub(crate) size: Size,
@@ -204,6 +207,22 @@ impl Display {
 
     pub fn native(&self) -> Size {
         self.output.map_or(self.size, |o| o.0)
+    }
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn prime_target(&self, owner: u32, window: u32) -> bool {
+        let [w] = self.stack.as_slice() else {
+            return false;
+        };
+        w.owner == owner
+            && w.id == window
+            && w.frame.is_some()
+            && !w.chrome.hidden
+            && !self.decorated
+            && self.overlay.is_none()
+            && self.waiting.is_empty()
+            && self.output.is_some_and(|(size, n, d)| {
+                n == d && (w.x, w.y, w.w, w.h) == (0, 0, size.width, size.height)
+            })
     }
     pub fn logical_point(&self, x: u32, y: u32) -> (u32, u32) {
         let Some((_, n, d)) = self.output else {
@@ -508,7 +527,7 @@ impl Display {
                     .iter_mut()
                     .find(|w| w.owner == owner && w.id == id)
                     .ok_or(4u32)?;
-                if mask > 127 || title > win.h || win.pending.is_some_and(|(_, h)| title > h) {
+                if mask > 255 || title > win.h || win.pending.is_some_and(|(_, h)| title > h) {
                     return Err(2);
                 }
                 if win.chrome.restore.is_some()
@@ -537,6 +556,7 @@ impl Display {
                 if mask & x12_wire::MASK_TEXT == 0 && self.wm.focus == Some((owner, id)) {
                     self.wm.cancel_text();
                 }
+                self.wm.update_subscription((owner, id), mask);
                 win.mask = mask;
                 win.title = title;
                 if mask == 0 {
@@ -560,7 +580,31 @@ impl Display {
             w.layout_origin = None;
         }
     }
+    pub fn clipboard(&mut self, owner: u32, write: bool, data: &[u8]) -> Result<Vec<u8>, u32> {
+        if self.wm.focus.map(|(session, _)| session) != Some(owner) {
+            return Err(4);
+        }
+        if write {
+            if !x12_wire::valid_clipboard(data) {
+                return Err(2);
+            }
+            self.clipboard = (!data.is_empty()).then(|| (owner, data.to_vec()));
+            Ok(Vec::new())
+        } else if data.is_empty() {
+            Ok(self
+                .clipboard
+                .as_ref()
+                .map(|(_, text)| text.clone())
+                .unwrap_or_default())
+        } else {
+            Err(2)
+        }
+    }
+
     pub fn disconnect(&mut self, owner: u32) {
+        if matches!(&self.clipboard, Some((id, _)) if *id == owner) {
+            self.clipboard = None;
+        }
         self.waiting.retain(|p| p.key.session != owner);
         self.wm.forget(owner, None);
         if let Some(d) = &mut self.damage {

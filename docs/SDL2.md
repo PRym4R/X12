@@ -29,7 +29,8 @@ SDL retains its own license and notices. No system SDL installation changes.
 
 The [event probe](../tests/sdl2_events.c) runs against a temporary
 headless server. The [harness](../tests/sdl2.py) checks the active driver
-name, clicks, scancodes, acute composition, Russian input, server-initiated
+name, click and drag state, hover, wheel deltas, key repeats and releases,
+acute composition, Russian input, server-initiated
 resize, 1x/2x backing images and Escape. This optional suite is separate
 from the offline core tests. Use `make sdl2 SDL2_ARCHIVE=target/sdl2.tar.gz`
 to build without running the probe.
@@ -46,7 +47,7 @@ export X12_DISPLAY="$PWD/target/live/display.sock"
 target/sdl2/testdrawchessboard
 ```
 
-Click the board and press Escape. To link another single-window SDL2
+Click the board and press Escape. To link another SDL2
 software application, use the same headers and static libraries.
 
 ```sh
@@ -62,15 +63,30 @@ with pitch 5120, uinput and root access, run
 guest console, writes to its framebuffer and saves the full display to
 `target/sdl2/scanout.png`. The test samples the centers of all 64 squares
 and uses synthetic evdev devices to focus the window and press Escape.
+It then verifies two distinct window colors on the same framebuffer.
+
+## Clipboard
+
+With [clipboard support](../protocol/draft-0.2.md#text-clipboard),
+`SDL_SetClipboardText`, `SDL_GetClipboardText` and `SDL_HasClipboardText`
+use the shared X12 display clipboard. Only the focused connection has
+access. Closing the writing connection clears its text. Use `SDL_free`
+on returned strings. The headless test copies multilingual text between
+two SDL processes and clears it from the receiving process.
+Older servers retain SDL's process-local fallback.
 
 ## Current limits
 
-- One visible software window per connection. Full-frame XRGB8888 uploads
-  use reusable shared memory where available. No GPU or partial updates.
+- Multiple software windows share one connection. Each has its own SDL
+  framebuffer. Full XRGB8888 uploads reuse one staging image and shared
+  memory where available. The server retains each presented snapshot.
+  Alternating pixel sizes can reallocate the staging image on every switch.
+  No GPU or partial updates.
 - Use server-driven resize. Programmatic resizing, window movement,
   hiding, fullscreen switching and multi-monitor behavior are unverified.
-- The protocol reports key presses, clicks and drag motion. The driver
-  synthesizes immediate releases. Held controls, hover, scrolling and
-  multiple mouse buttons need further work.
+- With [input transitions](../protocol/draft-0.2.md#input-transitions)
+  the driver forwards key and left-button releases, hover and wheel steps.
+  Older servers fall back to immediate synthetic releases. Other buttons
+  and high-resolution scrolling remain open.
 - The library is built for the video tests with sound and joystick
-  support disabled. It does not implement a shared system clipboard.
+  support disabled. The primary selection remains process-local.

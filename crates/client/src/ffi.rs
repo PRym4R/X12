@@ -4,6 +4,99 @@ use std::{
     ptr,
 };
 
+#[no_mangle]
+pub unsafe extern "C" fn x12_set_clipboard(c: *mut Client, text: *const c_char) -> i32 {
+    if c.is_null() || text.is_null() {
+        return -1;
+    }
+    match CStr::from_ptr(text).to_str() {
+        Ok(s) => (*c).set_clipboard(s).err().unwrap_or(0),
+        Err(_) => 2,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn x12_get_clipboard(
+    c: *mut Client,
+    out: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    if c.is_null() || out.is_null() || capacity == 0 {
+        return -1;
+    }
+    *out = 0;
+    match (*c).clipboard() {
+        Ok(s) if s.len() < capacity => {
+            ptr::copy_nonoverlapping(s.as_ptr(), out.cast(), s.len());
+            *out.add(s.len()) = 0;
+            0
+        }
+        Ok(_) => 3,
+        Err(code) => code,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_import_dma_system(
+    c: *mut Client,
+    image: u32,
+    format: u32,
+    fd: i32,
+    offset: u64,
+    stride: u64,
+    modifier: u64,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).import_dma_system(image, format, &file, offset, stride, modifier)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+unsafe fn duplicate_fd(fd: i32) -> Result<std::fs::File, ()> {
+    use std::os::fd::FromRawFd;
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    let copy = fcntl(fd, 1030, 0); // F_DUPFD_CLOEXEC
+    if copy < 0 {
+        return Err(());
+    }
+    Ok(std::fs::File::from_raw_fd(copy))
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_flip(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).prime_flip(window, &file, width, height, pitch)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_end(c: *mut Client, window: u32) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    (*c).prime_end(window).err().unwrap_or(0)
+}
+
 fn handle(result: Result<Client, i32>) -> *mut Client {
     result.map_or(ptr::null_mut(), |c| Box::into_raw(Box::new(c)))
 }
