@@ -3,7 +3,11 @@
 Use a Linux x86-64 checkout with Rust and Cargo 1.85.1 or newer, GNU Make,
 GCC, libc development headers and Python 3. On Debian 13 the build packages
 are available via `apt install build-essential cargo rustc python3`.
-For the full checks and documentation add `procps coreutils pkg-config doxygen`.
+For the full checks and documentation on Debian add `procps coreutils pkg-config doxygen`.
+
+On Void Linux, install the build and test tools with
+`sudo xbps-install -S base-devel rust cargo python3 procps-ng coreutils`.
+
 Run the commands below from the repository root.
 
 ## Try it without a display
@@ -25,7 +29,7 @@ The separate Python landscape example saves a 640 by 400 image to
 | Check the core offline | `make test` | Rust tests, 14 integration suites, a snapshot and a release build |
 | Validate the distribution | `sh tests/package-install.sh` | Checksums, a clean build, installed binaries and uninstall |
 | Run SDL applications | [SDL2 guide](SDL2.md) | Two windows, focus, scaling and UTF-8 clipboard transfers |
-| Exercise direct scanout | [KMS guide](../README.md#optional-drmkms-output-linux-x86-64) | Use an idle disposable VM with DRM and VT access |
+| Exercise direct scanout | [KMS guide](DISPLAY.md#optional-drmkms-output-linux-x86-64) | Use an idle disposable VM with DRM and VT access |
 
 ## Keep the window alive
 
@@ -50,7 +54,7 @@ The probe draws nothing and exits with a nonzero status on failure.
 
 Press Enter to close the C client. Stop the server with Ctrl+C. Use a new
 session directory on restart. The listener above is headless. To see a
-window on a test VM, read the [framebuffer precautions](../README.md#standalone-framebuffer-preview-development-branch)
+window on a test VM, read the [framebuffer precautions](DISPLAY.md#standalone-framebuffer-preview)
 and replace `--listen` with `--fbdev`. The server owns the display and the
 application is the client.
 

@@ -7,7 +7,9 @@ backends/sdl2/build.sh
 backends/sdl2/SDL_x12video.c
 tests/sdl2.py
 tests/sdl2_events.c
+docs/DISPLAY.md
 docs/QUICKSTART.md
+docs/SESSIONS.md
 docs/SDL2.md
 examples/hello.c
 tests/install.sh

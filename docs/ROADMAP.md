@@ -186,13 +186,13 @@ This release number is independent of the existing 0.2 wire draft.
   Exercise exclusive delivery, focus, Shift, VT switching and exit via uinput.
 - [x] Run the server under a non-root UID with a controlling VT and device
   permissions. Reject changed evdev nodes and revoked access on VT return.
-  See the [access fixture](../README.md#device-access-on-vt-return).
+  See the [access fixture](DISPLAY.md#device-access-on-vt-return).
 - [x] Keep clients alive on active evdev device loss. Test explicit
-  [replacement](../README.md#replace-a-disconnected-input-device) of each
+  [replacement](DISPLAY.md#replace-a-disconnected-input-device) of each
   virtual device while the other keeps working.
 - [ ] Integrate seat authorization and live revocation. Verify console
   isolation for multiple keyboards and removal while switched away.
-- [x] Add [optional DRM/KMS scanout](../README.md#optional-drmkms-output-linux-x86-64)
+- [x] Add [optional DRM/KMS scanout](DISPLAY.md#optional-drmkms-output-linux-x86-64)
   for one active connector. [Test](../tests/kms.py) mode selection, scanout
   pixels, VT release, reacquisition and restoration in a bochs-drm VM.
 - [x] Match standalone display geometry to the selected KMS or fbdev mode.

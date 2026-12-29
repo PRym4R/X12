@@ -34,3 +34,24 @@ commands, expected result and actual output. For a running Unix listener,
 include `target/release/x12-info PATH_TO_DISPLAY_SOCKET` output if possible.
 Redact personal paths and private data. Report whether the failure occurs
 in headless mode, the QEMU demo or standalone framebuffer mode.
+
+## Source layout
+
+| Path | Contents |
+| --- | --- |
+| crates/client/ | Rust client and C ABI |
+| include/ | Public C header |
+| crates/wire/ | Binary frame codec |
+| crates/server/ | Software compositor, input, headless, fbdev and DRM/KMS backends |
+| backends/sdl2/ | Experimental SDL2 video driver and build script |
+| tests/ | Protocol, client, display, transport and installation checks |
+| protocol/ | Wire drafts, buffer layout and presentation lifecycle |
+| docs/ | Architecture draft and project roadmap |
+| crates/editor/ | Experimental text editor for the QEMU guest |
+| examples/ | Clients, decorator and window manager experiments |
+| scripts/ | Windows PowerShell launcher, note storage and export |
+| tools/ | Offline checks, source packaging and guest build |
+
+See [Interactive QEMU demo](tools/qemu/README.md) for the diskless Linux build and mouse controls.
+See [XWM](protocol/wm.md) for experimental external window policy,
+the docking manager and its failure tests.
