@@ -330,7 +330,7 @@ pub fn render(
             } else if pos != previous {
                 bands.extend(damage(previous.1, pos.1, vh, h, stride, lh));
             }
-            let bands = super::output::repair(&bands, &[]);
+            super::output::normalize(&mut bands);
             for band in &bands {
                 bytes[band.clone()].copy_from_slice(&scene[band.clone()]);
             }
@@ -752,7 +752,7 @@ fn incremental_matches_full_render() {
         cursor(&mut scene[origin..], stride, step, (w, vh), old, (640, 400));
         let mut pages = [scene.clone(), vec![0; scene.len()]];
         let mut back = 1;
-        let mut previous = [0..scene.len(), 0..0];
+        let mut previous = vec![0..scene.len()];
         for pos in [
             (1, 0),
             (3, 3),
@@ -762,7 +762,8 @@ fn incremental_matches_full_render() {
             (320, 200),
             (0, 0),
         ] {
-            let bands = damage(old.1, pos.1, vh, h, stride, 400);
+            let mut bands = damage(old.1, pos.1, vh, h, stride, 400).to_vec();
+            super::output::normalize(&mut bands);
             for band in &bands {
                 scene[band.clone()].fill(0x77);
             }

@@ -4,30 +4,70 @@ use std::{
 };
 pub type Bands = Vec<std::ops::Range<usize>>;
 
-// The next back buffer is two frames old. Refresh the union of this
-// frame's damage and the previous frame's damage from the latest scene.
-pub(super) fn repair(
-    current: &[std::ops::Range<usize>],
-    previous: &[std::ops::Range<usize>],
-) -> Bands {
-    let mut ranges: Vec<_> = current
-        .iter()
-        .chain(previous)
-        .filter(|r| !r.is_empty())
-        .cloned()
-        .collect();
-    ranges.sort_unstable_by_key(|r| r.start);
-    let mut merged: Vec<std::ops::Range<usize>> = Vec::with_capacity(4);
-    for r in ranges {
-        if let Some(last) = merged.last_mut() {
-            if r.start <= last.end {
-                last.end = last.end.max(r.end);
-                continue;
-            }
-        }
-        merged.push(r);
+// Scene patches arrive in scanline order, but cursor repairs may be
+// appended anywhere. Keep the existing allocation for the normalized list.
+pub(super) fn normalize(bands: &mut Bands) {
+    bands.retain(|r| !r.is_empty());
+    if !bands.is_sorted_by_key(|r| r.start) {
+        bands.sort_unstable_by_key(|r| r.start);
     }
-    merged
+    bands.dedup_by(|next, prev| {
+        if next.start > prev.end {
+            return false;
+        }
+        prev.end = prev.end.max(next.end);
+        true
+    });
+}
+
+// The next back buffer is two frames old. Merge the two normalized lists
+// directly into the writes, without allocating or sorting a combined list.
+#[cfg(any(feature = "kms", test))]
+pub(super) fn repair<'a>(
+    current: &'a [std::ops::Range<usize>],
+    previous: &'a [std::ops::Range<usize>],
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    let mut a = current.iter().peekable();
+    let mut b = previous.iter().peekable();
+    let mut ranges = std::iter::from_fn(move || match (a.peek(), b.peek()) {
+        (Some(x), Some(y)) if x.start <= y.start => a.next(),
+        (_, Some(_)) => b.next(),
+        _ => a.next(),
+    })
+    .peekable();
+    std::iter::from_fn(move || {
+        let mut span = ranges.next()?.clone();
+        while let Some(next) = ranges.next_if(|r| r.start <= span.end) {
+            span.end = span.end.max(next.end);
+        }
+        Some(span)
+    })
+}
+
+#[test]
+fn repair_matches_union_for_every_pair_of_eight_byte_masks() {
+    let bands = |mask: usize| {
+        let mut v: Bands = (0..8)
+            .rev()
+            .filter(|i| mask & (1 << i) != 0)
+            .map(|i| i..i + 1)
+            .collect();
+        v.push(0..0);
+        normalize(&mut v);
+        v
+    };
+    let patterns: Vec<_> = (0..256).map(bands).collect();
+    for (a, left) in patterns.iter().enumerate() {
+        for (b, right) in patterns.iter().enumerate() {
+            assert!(
+                repair(left, right).eq(patterns[a | b].iter().cloned()),
+                "{a} {b}"
+            );
+        }
+    }
+    let mut nested = vec![6..8, 0..7, 1..2, 2..4, 8..9, 12..15, 12..15];
+    normalize(&mut nested);
+    assert_eq!(nested, [0..9, 12..15]);
 }
 
 pub enum Output {
