@@ -228,7 +228,7 @@ static int switch_fb(struct output *o, uint32_t fb) {
         if (remaining <= 0) return ETIMEDOUT;
         int result = poll(&pfd, 1, (int)remaining);
         if (result < 0 && errno == EINTR) continue;
-        if (result < 0) return errno;
+        if (result < 0) return EIO;
         if (!result) return ETIMEDOUT;
         if (!(pfd.revents & POLLIN) || drmHandleEvent(o->fd, &events)) return EIO;
     }
@@ -237,7 +237,9 @@ static int switch_fb(struct output *o, uint32_t fb) {
     uint32_t retired = o->direct;
     o->direct = o->queued;
     o->queued = 0;
-    if (retired && drmModeRmFB(o->fd, retired)) return errno ? errno : EIO;
+    /* The new buffer is already live. Never report a recoverable import
+       error to the caller after the page flip has completed. */
+    if (retired && drmModeRmFB(o->fd, retired)) return EIO;
     return 0;
 }
 
