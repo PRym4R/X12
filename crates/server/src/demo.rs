@@ -290,17 +290,7 @@ pub fn render(
                     for (x, y, width, pixels) in patches {
                         for (dy, row) in pixels.chunks_exact(width as usize).enumerate() {
                             let offset = (y as usize + dy) * stride + x as usize * step;
-                            let range = offset..offset + row.len() * step;
-                            let dst = &mut scene[range.clone()];
-                            let mut changed = false;
-                            for (pixel, rgb) in dst.chunks_exact_mut(step).zip(row) {
-                                let value = rgb.to_le_bytes();
-                                if pixel != &value[..step] {
-                                    pixel.copy_from_slice(&value[..step]);
-                                    changed = true;
-                                }
-                            }
-                            if changed {
+                            if let Some(range) = update_row(&mut scene, offset, step, row) {
                                 bands.push(range);
                             }
                         }
@@ -628,6 +618,57 @@ pub fn render(
         }
     }
     Ok(())
+}
+
+// A damage rectangle may cover unchanged pixels on either side of a
+// small edit. Keep at most one write per row, aligned to whole pixels.
+fn update_row(
+    scene: &mut [u8],
+    offset: usize,
+    step: usize,
+    row: &[u32],
+) -> Option<std::ops::Range<usize>> {
+    let end = offset + row.len() * step;
+    let mut first = end;
+    let mut last = offset;
+    for (i, (pixel, rgb)) in scene[offset..end]
+        .chunks_exact_mut(step)
+        .zip(row)
+        .enumerate()
+    {
+        let value = rgb.to_le_bytes();
+        if pixel != &value[..step] {
+            pixel.copy_from_slice(&value[..step]);
+            let at = offset + i * step;
+            first = first.min(at);
+            last = at + step;
+        }
+    }
+    (first < last).then_some(first..last)
+}
+
+#[test]
+fn sparse_row_damage_is_pixel_aligned() {
+    for step in [3, 4] {
+        let mut scene = vec![0u8; 1920 * step + 16];
+        let mut row = vec![0u32; 1920];
+        row[800] = 0x123456;
+        let start = 8 + 800 * step;
+        assert_eq!(
+            update_row(&mut scene, 8, step, &row),
+            Some(start..start + step)
+        );
+        assert_eq!(&scene[start..start + step], &[0x56, 0x34, 0x12, 0][..step]);
+        assert_eq!(update_row(&mut scene, 8, step, &row), None);
+        row[0] = 1;
+        row[1919] = 2;
+        assert_eq!(
+            update_row(&mut scene, 8, step, &row),
+            Some(8..8 + 1920 * step)
+        );
+        assert_eq!(&scene[..8], &[0; 8]);
+        assert_eq!(&scene[8 + 1920 * step..], &[0; 8]);
+    }
 }
 
 // Anchor in output pixels. The sprite shape must never depend on the
