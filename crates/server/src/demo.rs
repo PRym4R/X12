@@ -375,30 +375,17 @@ pub fn render(
         }
         #[cfg(feature = "kms")]
         if let Some(job) = request.take() {
-            let result = if console.as_ref().is_some_and(|c| !c.active) {
-                Err(3)
-            } else if !shared.lock().unwrap().prime_target(job.owner, job.window) {
-                Err(4)
-            } else if let Some((ref file, pitch)) = job.buffer {
-                if let super::output::Output::Kms(card) = &mut fb {
-                    let next = super::prime::Scanout::new(&job, file)?;
-                    if direct.as_ref().is_some_and(|old| old.conflicts(&next)) {
-                        Err(2)
-                    } else if let Err(code) = card.prime(file, pitch, job.release.as_ref())? {
-                        Err(code)
-                    } else {
-                        if let Some(old) = direct.replace(next) {
-                            old.release(&shared, 1);
-                        }
-                        Ok(())
-                    }
-                } else {
-                    Err(1)
-                }
-            } else {
-                Ok(())
-            };
-            let _ = job.done.send(result);
+            let vt_active = console.as_ref().is_none_or(|c| c.active);
+            super::prime::dispatch(
+                job,
+                &shared,
+                &mut direct,
+                vt_active,
+                |file, pitch, release| match &mut fb {
+                    super::output::Output::Kms(card) => card.prime(file, pitch, release),
+                    _ => Ok(Err(1)),
+                },
+            )?;
         }
         let mut events = Vec::new();
         if mouse.is_some() || keyboard.is_some() {

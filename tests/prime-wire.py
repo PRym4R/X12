@@ -14,8 +14,8 @@ from socket_client import Client
 
 if not __debug__ or sys.argv[1:] not in (["--disposable-vm"], ["--disposable-vm", "--capture"],
                                          ["--disposable-vm", "--acquire"], ["--disposable-vm", "--release"],
-                                         ["--disposable-vm", "--combined"]):
-    sys.exit("Run with assertions enabled and --disposable-vm [--capture | --acquire | --release | --combined]")
+                                         ["--disposable-vm", "--combined"], ["--disposable-vm", "--async"]):
+    sys.exit("Run with assertions enabled and --disposable-vm [--capture | --acquire | --release | --combined | --async]")
 
 def vgem_fence(stack):
     # Linux x86-64 DRM dumb buffer, PRIME export, VGEM_FENCE_ATTACH,
@@ -75,11 +75,14 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
             probe.call(34, 1, error=1)
             probe.call(35, 1, error=1)
             probe.call(36, 1, error=1)
+            probe.call(37, 1, error=1)
             probe.call(31, 1, 800, 600, 1, 3200, 0, 0, error=2)
             probe.call(32, 1, 0, error=2)
             probe.call(32, 1, error=4)
         args = ["target/prime-client", path]
         passed = ()
+        if "--async" in sys.argv:
+            args.append("async")
         if "--release" in sys.argv or "--combined" in sys.argv:
             args.append("release")
         if "--acquire" in sys.argv or "--combined" in sys.argv:

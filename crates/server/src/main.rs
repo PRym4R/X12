@@ -446,8 +446,10 @@ fn serve_transport(
         local |= dma::capability();
         #[cfg(feature = "kms")]
         if kms && session.display.lock().unwrap().prime.is_some() {
-            local |=
-                x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE | x12_wire::CAP_PRIME_ACQUIRE;
+            local |= x12_wire::CAP_PRIME
+                | x12_wire::CAP_PRIME_RELEASE
+                | x12_wire::CAP_PRIME_ACQUIRE
+                | x12_wire::CAP_PRIME_ASYNC;
             if session.display.lock().unwrap().prime_syncobj {
                 local |= x12_wire::CAP_PRIME_SYNCOBJ | x12_wire::CAP_PRIME_FENCED;
             }
@@ -491,6 +493,7 @@ fn serve_transport(
                         | x12_wire::BIND32
                         | x12_wire::IMPORT_DMA
                         | x12_wire::PRIME_FLIP
+                        | x12_wire::PRIME_ASYNC
                         | x12_wire::PRIME_TRACKED
                         | x12_wire::PRIME_ACQUIRE
                         | x12_wire::PRIME_SYNCOBJ
@@ -576,7 +579,7 @@ fn serve_transport(
                     if x12_wire::prime_caps(op)
                         .is_some_and(|required| bits & required == required) =>
                 {
-                    prime::submit(&session, port.as_ref(), op, &f.data, file, fence, extra)?
+                    prime::submit(&session, port.as_ref(), &f, file, fence, extra)?
                 }
                 (_, op) if x12_wire::prime_caps(op).is_some() => Err(1),
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -886,7 +889,9 @@ fn serve_transport(
             byte_reply.unwrap_or_else(|| words.into_iter().flat_map(u32::to_be_bytes).collect());
         f.time = start.elapsed().as_nanos() as u64;
         if let Some(port) = &port {
-            if !kms_ack {
+            // The display worker queued the acceptance before attempting scanout.
+            let prime_ack = f.kind == 1 && f.major == 0 && f.minor == x12_wire::PRIME_ASYNC;
+            if !kms_ack && !prime_ack {
                 let watch = f.major == 0
                     && f.minor == 0
                     && f.kind == 1

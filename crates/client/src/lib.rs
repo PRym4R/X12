@@ -234,8 +234,11 @@ impl Client {
         }
     }
     fn event(&self, f: Frame) -> Result<Option<Event>, i32> {
-        if f.major == 2 && f.minor == x12_wire::PRIME_RELEASE {
+        if f.major == 2 && matches!(f.minor, x12_wire::PRIME_RELEASE | x12_wire::PRIME_DONE) {
+            let done = f.minor == x12_wire::PRIME_DONE;
+            let caps = self.capabilities().unwrap_or_default();
             let required = x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE;
+            let asynchronous = caps & x12_wire::CAP_PRIME_ASYNC != 0;
             if f.kind != 3
                 || self.seq == 0
                 || f.seq != self.seq
@@ -245,11 +248,16 @@ impl Client {
                 return Err(-1);
             }
             let (window, a, b) = (word(&f.data), word(&f.data[4..]), word(&f.data[8..]));
-            if window == 0 || a == 0 || !(1..=3).contains(&b) {
+            let valid = if done {
+                asynchronous && matches!(b, 1 | 2)
+            } else {
+                matches!(b, 1..=3) || (asynchronous && b == 4)
+            };
+            if window == 0 || a == 0 || !valid {
                 return Err(-1);
             }
             return Ok(Some(Event {
-                kind: 18,
+                kind: if done { 19 } else { 18 },
                 window,
                 a,
                 b,
@@ -817,6 +825,15 @@ mod tests {
         );
         assert!(c.event(frame(0, 2)).is_err());
         assert!(c.event(frame(8, 4)).is_err());
+        let asynchronous = stream(bits | x12_wire::CAP_PRIME_ASYNC, 12, &[]).unwrap();
+        let done = |reason| Frame {
+            minor: x12_wire::PRIME_DONE,
+            ..frame(8, reason)
+        };
+        assert!(c.event(done(1)).is_err());
+        assert!(asynchronous.event(done(3)).is_err());
+        assert_eq!(asynchronous.event(done(2)).unwrap().unwrap().kind, 19);
+        assert_eq!(asynchronous.event(frame(8, 4)).unwrap().unwrap().kind, 18);
         assert!(stream(x12_wire::CAP_PRIME, 12, &[])
             .unwrap()
             .event(frame(7, 1))

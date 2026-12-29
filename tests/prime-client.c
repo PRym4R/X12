@@ -16,6 +16,7 @@
 #include <x12.h>
 
 static int fence = -1;
+static int asynchronous;
 static int sync_card = -1;
 static uint32_t sync_handles[16];
 
@@ -80,7 +81,23 @@ static void submit(X12 *c, unsigned phase, unsigned cookie) {
     assert(x12_prime_flip(c, 1, dma, 800, 600, 3196) == 2);
     assert(x12_present_auto(c, 1, 1, dma, 3196, 99, &direct) == 2 && direct == 99);
     int rc;
-    if (sync_card >= 0 && cookie) {
+    if (asynchronous && cookie) {
+        if (cookie == 12)
+            assert(x12_prime_async(c, 1, dma, 800, 600, pitch, 11) == X12_INVALID);
+        assert(!x12_prime_async(c, 1, dma, 800, 600, pitch, cookie));
+        X12Event outcome;
+        assert(!x12_next_event(c, &outcome));
+        assert(outcome.type == X12_PRIME_DONE && outcome.window == 1 && outcome.a == cookie);
+        if (cookie == 16) {
+            assert(outcome.b == X12_PRIME_DROPPED);
+            released(c, cookie, X12_PRIME_DISCARDED);
+            close(dma);
+            return;
+        }
+        assert(outcome.b == X12_PRIME_PRESENTED);
+        direct = 1;
+        rc = 0;
+    } else if (sync_card >= 0 && cookie) {
         uint32_t *sync = &sync_handles[cookie];
         int out;
         assert(!drmSyncobjCreate(sync_card, 0, sync));
@@ -144,7 +161,10 @@ int main(int argc, char **argv) {
         assert(sync_card >= 0);
         required |= X12_CAP_PRIME_SYNCOBJ;
     }
-    if (argc == 4 || (argc == 3 && sync_card < 0)) {
+    if (argc == 3 && !strcmp(argv[2], "async")) {
+        asynchronous = 1;
+        required |= X12_CAP_PRIME_ASYNC;
+    } else if (argc == 4 || (argc == 3 && sync_card < 0)) {
         if (argc == 4) required |= X12_CAP_PRIME_FENCED;
         fence = atoi(argv[argc - 1]);
         required |= X12_CAP_PRIME_ACQUIRE;
@@ -173,6 +193,12 @@ int main(int argc, char **argv) {
     submit(c, 0, 15);
     submit(c, 1, 14);
     released(c, 14, X12_PRIME_PAUSED);
+    /* The harness holds tty2 until PAUSED. Each discarded submission
+       must permit immediate cookie reuse without a second release. */
+    if (asynchronous) {
+        submit(c, 0, 16);
+        submit(c, 0, 16);
+    }
     puts("PAUSED");
     assert(getchar() == '\n');
     submit(c, 0, sync_card >= 0 ? 10 : 0);

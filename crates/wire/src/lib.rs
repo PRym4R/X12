@@ -21,6 +21,9 @@ pub const CAP_PRIME_SYNCOBJ: u32 = 1048576;
 pub const PRIME_SYNCOBJ: u16 = 35;
 pub const CAP_PRIME_FENCED: u32 = 2097152;
 pub const PRIME_FENCED: u16 = 36;
+pub const CAP_PRIME_ASYNC: u32 = 4194304;
+pub const PRIME_ASYNC: u16 = 37;
+pub const PRIME_DONE: u16 = 6;
 
 /// Additional capability bits are explicit so older servers supporting
 /// both individual operations never receive a three-descriptor frame.
@@ -29,6 +32,7 @@ pub fn prime_caps(op: u16) -> Option<u32> {
     Some(match op {
         PRIME_FLIP | PRIME_END => CAP_PRIME,
         PRIME_TRACKED => tracked,
+        PRIME_ASYNC => tracked | CAP_PRIME_ASYNC,
         PRIME_ACQUIRE => tracked | CAP_PRIME_ACQUIRE,
         PRIME_SYNCOBJ => tracked | CAP_PRIME_SYNCOBJ,
         PRIME_FENCED => tracked | CAP_PRIME_ACQUIRE | CAP_PRIME_SYNCOBJ | CAP_PRIME_FENCED,

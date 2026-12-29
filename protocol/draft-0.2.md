@@ -43,6 +43,7 @@ Bit value 262144 enables tracked VirtIO scanout with bit 131072.
 Bit value 524288 enables a Linux sync_file acquire fence with both PRIME bits.
 Bit value 1048576 enables DRM syncobj release fences with both PRIME bits.
 Bit value 2097152 enables combined fences with all four preceding PRIME bits.
+Bit value 4194304 enables asynchronous direct scanout with PRIME and PRIME_RELEASE.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -369,6 +370,39 @@ A rejected submission creates no release event or release fence. Producer
 writes can still be pending. Never fall back to an unfenced submission
 while they are pending. Success confirms presentation only. Follow the
 core 35 retirement rules and drain PrimeRelease before reusing storage.
+
+### Asynchronous direct scanout (core 37)
+
+PrimeAsync requires PRIME, PRIME_RELEASE and PRIME_ASYNC (4194304).
+Use the same 32-byte body and single DMA-BUF descriptor as PrimeTracked
+on a trusted local VirtIO connection. Finish all writes first. The cookie
+must be nonzero and unique until both notifications have been consumed.
+Wire request sequences must still increase. The display worker serializes
+admission and flips. It may wait for an earlier flip before accepting a
+request. The snapshot queue depth setting does not apply to direct scanout.
+
+The empty success reply confirms acceptance before the flip attempt.
+A rejection produces no events and takes no ownership. Ordinary PRIME
+validation applies, including error 2 for active storage or an active
+cookie, 3 for a full request queue and 4 for initial ineligibility.
+
+After acceptance a live session gets exactly one of each event. Match
+by window and cookie, since the header sequence may reflect a later reply.
+
+* PrimeDone (kind 3, major 2, minor 6) carries three big-endian u32 words
+  for window, cookie and outcome. Outcome 1 means the page flip completed.
+  Outcome 2 means the worker discarded the frame before scanout because
+  the VT was inactive, eligibility changed or DRM rejected the import
+  or flip before commitment. The previous scanout is unaffected by a drop.
+* PrimeRelease (major 2, minor 5) uses reasons 1 through 3 for a presented
+  buffer. Reason 4 releases a discarded buffer that never reached scanout.
+
+The Rust and C clients report event types 19 and 18 respectively for
+PrimeDone and PrimeRelease, with the cookie in a and outcome or reason
+in b. Only release authorizes reuse. A presented buffer can remain active
+until another submission, composition or VT pause. Do not wait for its
+release before supplying a replacement from different storage. Disconnect
+or uncertain flip completion requires abandoning outstanding storage.
 
 ## System-heap DMA-BUF snapshot
 

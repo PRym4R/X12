@@ -3,7 +3,9 @@
 The [Rust model](../crates/wire/src/presentation.rs) defines valid
 transitions. [Draft 0.2](draft-0.2.md#presentasync-core-17) implements
 headless and KMS snapshots, including supersession before scanout.
-Delayed release remains model-only. Present, Sync and reusable RGB upload
+[Asynchronous direct scanout](draft-0.2.md#asynchronous-direct-scanout-core-37)
+uses the DMA-BUF storage identity and a client cookie. It delays release
+until scanout retires and sends a separate release even for a drop. Present, Sync and reusable RGB upload
 replies retain their previous behavior.
 Run `cargo test --offline --locked -p x12-wire presentation::`.
 

@@ -78,6 +78,31 @@ impl Client {
         )
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    /// Submit completed pixels. Success confirms acceptance only. Drain
+    /// both PRIME_DONE and PRIME_RELEASE before recycling the cookie.
+    pub fn prime_async(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+    ) -> Result<(), i32> {
+        self.submit_tracked(
+            window,
+            file,
+            width,
+            height,
+            pitch,
+            cookie,
+            None,
+            None,
+            x12_wire::PRIME_ASYNC,
+        )
+    }
+
     /// Submit with a Linux sync_file acquire fence. The release event still
     /// governs reuse. A timeout does not imply producer completion.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

@@ -159,6 +159,12 @@ cc -Wall -Wextra -Werror -Iinclude tests/prime-client.c target/debug/libx12.a \
 python3 tests/prime-wire.py --disposable-vm
 ```
 
+Run `python3 tests/prime-wire.py --disposable-vm --async` in that guest
+to check [asynchronous direct scanout](protocol/draft-0.2.md#asynchronous-direct-scanout-core-37).
+The client checks presentation before retirement, active cookie rejection
+and two dropped frames while tty2 is active. It waits for each release
+before reusing the cookie.
+
 Add `--capture` to hold each frame for three seconds for host screenshots.
 The test opens a second application, checks automatic composition and
 return to direct scanout, then switches to tty2 and back. It checks

@@ -110,6 +110,26 @@ pub unsafe extern "C" fn x12_prime_tracked(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[no_mangle]
+pub unsafe extern "C" fn x12_prime_async(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    cookie: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).prime_async(window, &file, width, height, pitch, cookie)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
 pub unsafe extern "C" fn x12_present_auto(
     c: *mut Client,
     window: u32,

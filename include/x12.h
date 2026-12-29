@@ -97,7 +97,15 @@ int x12_prime_syncobj(X12 *, uint32_t window, int fd, uint32_t width,
  * rejects this frame and does not establish producer completion. */
 int x12_prime_acquire(X12 *, uint32_t window, int fd, uint32_t width,
                       uint32_t height, uint32_t pitch, uint32_t cookie, int acquire_fd);
-enum { X12_PRIME_REPLACED=1, X12_PRIME_COMPOSED=2, X12_PRIME_PAUSED=3 };
+enum { X12_PRIME_REPLACED=1, X12_PRIME_COMPOSED=2, X12_PRIME_PAUSED=3,
+       X12_PRIME_DISCARDED=4 };
+enum { X12_CAP_PRIME_ASYNC=4194304, X12_PRIME_DONE=19,
+       X12_PRIME_PRESENTED=1, X12_PRIME_DROPPED=2 };
+/** Require PRIME, PRIME_RELEASE and PRIME_ASYNC. Borrow a completed DMA-BUF.
+ * Success confirms admission. PRIME_DONE reports a=cookie and b=outcome.
+ * Only PRIME_RELEASE permits reuse, including after PRIME_DROPPED. */
+int x12_prime_async(X12 *, uint32_t window, int fd, uint32_t width,
+                    uint32_t height, uint32_t pitch, uint32_t cookie);
 /** Require PRIME and PRIME_RELEASE. Use a unique nonzero cookie. Wait for
  * X12_PRIME_RELEASE (a=cookie, b=reason) before writing the buffer again.
  * Drain events even if another window has obscured the fullscreen window. */

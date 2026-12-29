@@ -31,10 +31,11 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
   two pending submissions, rejection, replacement and recovery.
 - [x] Test late release after direct scanout on replacement, overlap and VT pause
   in the [VirtIO test](../tests/prime-wire.py).
-- [ ] Extend asynchronous drop tests to direct scanout. A dropped frame still needs a release.
-  For each accepted submission on a live connection require exactly one
-  of each notification, in either order. Reject busy buffer reuse and
-  duplicate serials. A rejected request transfers no ownership.
+- [x] Add [asynchronous direct scanout](../protocol/draft-0.2.md#asynchronous-direct-scanout-core-37).
+  Test acceptance, active storage and cookie conflicts, exactly one completion
+  and release per frame, and uncertain flip errors with a simulated flip.
+- [ ] Run the VirtIO asynchronous test for replacement, VT pause, dropped
+  frames and cookie reuse with real DRM callbacks.
 - [x] Negotiate KMS queue depths of one to four (default two).
   Verify that a stalled reader cannot stall a second session. Define
   headless completion separately from physical display feedback.
