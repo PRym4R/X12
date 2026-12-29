@@ -79,6 +79,14 @@ enum { X12_CAP_PRIME=131072 };
 enum { X12_CAP_PRIME_RELEASE=262144, X12_PRIME_RELEASE=18 };
 enum { X12_CAP_PRIME_ACQUIRE=524288 };
 enum { X12_CAP_PRIME_SYNCOBJ=1048576 };
+enum { X12_CAP_PRIME_FENCED=2097152 };
+/** Require PRIME, PRIME_RELEASE, PRIME_ACQUIRE, PRIME_SYNCOBJ and PRIME_FENCED.
+ * Borrow a DMA-BUF, producer sync_file and fresh empty binary DRM syncobj.
+ * Timeout (3) does not imply producer completion. After success wait for
+ * retirement as with x12_prime_syncobj and drain the PRIME_RELEASE event. */
+int x12_prime_fenced(X12 *, uint32_t window, int fd, uint32_t width,
+                     uint32_t height, uint32_t pitch, uint32_t cookie,
+                     int acquire_fd, int release_fd);
 /** Require PRIME, PRIME_RELEASE and PRIME_SYNCOBJ. Finish rendering first.
  * Pass a fresh empty DRM binary syncobj fd per frame. Wait with WAIT_FOR_SUBMIT.
  * The replacement commit supplies the release fence. Both fds are borrowed. */

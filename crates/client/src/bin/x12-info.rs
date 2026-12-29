@@ -35,6 +35,10 @@ fn main() -> Result<(), String> {
         (x12_wire::CAP_DMA_SYSTEM, "System DMA-BUF snapshot"),
         (x12_wire::CAP_PRIME, "VirtIO direct scanout"),
         (x12_wire::CAP_PRIME_RELEASE, "VirtIO scanout release events"),
+        (
+            x12_wire::CAP_PRIME_FENCED,
+            "VirtIO combined acquire and release fences",
+        ),
         (x12_wire::CAP_PRIME_SYNCOBJ, "VirtIO DRM release fences"),
         (
             x12_wire::CAP_PRIME_ACQUIRE,

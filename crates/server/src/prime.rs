@@ -134,6 +134,22 @@ fn acquire(file: &File) -> Result<(), u32> {
     }
 }
 
+fn split_fences(
+    op: u16,
+    fence: Option<File>,
+    extra: Option<File>,
+) -> Result<(Option<File>, Option<File>), u32> {
+    Ok(match (op, fence, extra) {
+        (x12_wire::PRIME_FENCED, Some(a), Some(b)) => (Some(a), Some(b)),
+        (x12_wire::PRIME_ACQUIRE, Some(a), None) => (Some(a), None),
+        (x12_wire::PRIME_SYNCOBJ, Some(b), None) => (None, Some(b)),
+        (x12_wire::PRIME_TRACKED | x12_wire::PRIME_FLIP | x12_wire::PRIME_END, None, None) => {
+            (None, None)
+        }
+        _ => return Err(2),
+    })
+}
+
 pub fn submit(
     session: &Session,
     port: Option<&InputPort>,
@@ -141,6 +157,7 @@ pub fn submit(
     data: &[u8],
     file: Option<File>,
     fence: Option<File>,
+    extra: Option<File>,
 ) -> io::Result<Result<Vec<u32>, u32>> {
     let Some(wake) = port.and_then(|p| p.repaint.as_ref()) else {
         return Ok(Err(1));
@@ -148,15 +165,19 @@ pub fn submit(
     let end = op == x12_wire::PRIME_END;
     let length = match op {
         x12_wire::PRIME_END => 4,
-        x12_wire::PRIME_TRACKED | x12_wire::PRIME_ACQUIRE | x12_wire::PRIME_SYNCOBJ => 32,
+        x12_wire::PRIME_TRACKED
+        | x12_wire::PRIME_ACQUIRE
+        | x12_wire::PRIME_SYNCOBJ
+        | x12_wire::PRIME_FENCED => 32,
         _ => 28,
     };
-    if data.len() != length
-        || file.is_some() == end
-        || fence.is_some() != matches!(op, x12_wire::PRIME_ACQUIRE | x12_wire::PRIME_SYNCOBJ)
-    {
+    if data.len() != length || file.is_some() == end {
         return Ok(Err(2));
     }
+    let (acquire_fd, release) = match split_fences(op, fence, extra) {
+        Ok(pair) => pair,
+        Err(code) => return Ok(Err(code)),
+    };
     let word = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
     let window = word(0);
     let cookie = if length == 32 {
@@ -192,7 +213,7 @@ pub fn submit(
     } else {
         None
     };
-    if let Some(fence) = fence.as_ref().filter(|_| op == x12_wire::PRIME_ACQUIRE) {
+    if let Some(fence) = acquire_fd.as_ref() {
         if let Err(code) = acquire(fence) {
             return Ok(Err(code));
         }
@@ -204,7 +225,7 @@ pub fn submit(
             window,
             cookie,
             buffer,
-            release: fence.filter(|_| op == x12_wire::PRIME_SYNCOBJ),
+            release,
             done,
         })
         .is_err()
@@ -218,4 +239,30 @@ pub fn submit(
         .recv_timeout(Duration::from_secs(5))
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
     Ok(result.map(|_| Vec::new()))
+}
+
+#[cfg(test)]
+#[test]
+fn fence_order_and_count() {
+    use std::os::fd::AsRawFd;
+    use x12_wire::{PRIME_ACQUIRE, PRIME_FENCED, PRIME_SYNCOBJ, PRIME_TRACKED};
+    let file = || File::open("/dev/null").unwrap();
+    let (a, b) = (file(), file());
+    let expected = (a.as_raw_fd(), b.as_raw_fd());
+    let (producer, release) = split_fences(PRIME_FENCED, Some(a), Some(b)).unwrap();
+    assert_eq!(
+        (producer.unwrap().as_raw_fd(), release.unwrap().as_raw_fd()),
+        expected
+    );
+    for (op, count) in [
+        (PRIME_TRACKED, 0),
+        (PRIME_ACQUIRE, 1),
+        (PRIME_SYNCOBJ, 1),
+        (PRIME_FENCED, 2),
+    ] {
+        for actual in 0..=2 {
+            let result = split_fences(op, (actual >= 1).then(file), (actual == 2).then(file));
+            assert_eq!(result.is_ok(), actual == count);
+        }
+    }
 }

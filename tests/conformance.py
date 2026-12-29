@@ -114,7 +114,7 @@ exchange([((0, 0, 2, 1, 0x80000002), 1, (1, 0, 2, 65536, 1024, 1, 12, 1)),
           ((2, 1, 1, 1), 1, ()), ((12, 1, 0, 17, 0x80000000), 1, ()),
           ((4, 1, 0, 0), 1, (17,)), ((11, 1, 1), 2, (1,)), ((1,), 1, ())])
 exchange([((0, 0, 2, 0, 0), 1, (1, 0, 2, 65536, 1024, 1, 12, 0)),
-          ((12,), 2, (1,)), ((1,), 1, ())])
+          ((12,), 2, (1,)), ((36,), 2, (1,)), ((1,), 1, ())])
 print("PASS: Draft 0.2 negotiation, terminal rejection and feature gating")
 
 # Distinct pixels expose incorrect source offsets after clipping.

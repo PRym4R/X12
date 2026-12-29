@@ -29,7 +29,9 @@ struct Control {
     len: usize,
     level: i32,
     kind: i32,
-    rights: [i32; 2],
+    // CMSG_SPACE for three descriptors also fits a fourth. Own and
+    // close that descriptor before rejecting an oversized message.
+    rights: [i32; 4],
 }
 extern "C" {
     fn recvmsg(fd: i32, msg: *mut Msg, flags: i32) -> isize;
@@ -194,7 +196,7 @@ fn transfer(
     byte: &mut u8,
     control: &mut Control,
     send: bool,
-) -> io::Result<Option<[Option<File>; 2]>> {
+) -> io::Result<Option<[Option<File>; 3]>> {
     let mut iov = Iovec { base: byte, len: 1 };
     loop {
         let mut msg = Msg {
@@ -203,7 +205,11 @@ fn transfer(
             iov: &mut iov,
             count: 1,
             control,
-            space: size_of::<Control>(),
+            space: if send {
+                (control.len + 7) & !7
+            } else {
+                size_of::<Control>()
+            },
             flags: 0,
         };
         // SAFETY: all buffers are live and sized for the synchronous syscall.
@@ -223,18 +229,22 @@ fn transfer(
             }
             return Err(e);
         }
-        let mut received = [None, None];
+        let mut received = [None, None, None];
         if !send {
             // Space for only one cmsghdr. Linux closes truncated excess rights.
             if msg.space >= 20 && control.level == 1 && control.kind == 1 {
                 // SAFETY: each complete SCM_RIGHTS entry is a newly installed fd.
                 let count = control.len.min(msg.space).saturating_sub(16) / 4;
-                for (slot, &fd) in received.iter_mut().zip(&control.rights[..count]) {
-                    *slot = Some(unsafe { File::from_raw_fd(fd) });
+                for (index, &fd) in control.rights[..count].iter().enumerate() {
+                    let file = unsafe { File::from_raw_fd(fd) };
+                    if let Some(slot) = received.get_mut(index) {
+                        *slot = Some(file);
+                    }
                 }
             }
             if msg.flags & 8 != 0
-                || (msg.space != 0 && (received[0].is_none() || !matches!(control.len, 20 | 24)))
+                || (msg.space != 0
+                    && (received[0].is_none() || !matches!(control.len, 20 | 24 | 28)))
             {
                 return Err(io::ErrorKind::InvalidData.into());
             }
@@ -248,19 +258,43 @@ pub fn send(socket: &UnixStream, frame: &super::Frame, file: &File) -> io::Resul
 }
 
 pub fn send_with_fence(
-    mut socket: &UnixStream,
+    socket: &UnixStream,
     frame: &super::Frame,
     file: &File,
     fence: Option<&File>,
 ) -> io::Result<()> {
-    let mut bytes = Vec::new();
-    frame.write(&mut bytes)?;
-    let mut control = Control {
-        len: if fence.is_some() { 24 } else { 20 },
+    send_with_fences(socket, frame, file, fence, None)
+}
+
+fn rights(file: &File, fence: Option<&File>, release: Option<&File>) -> io::Result<Control> {
+    Ok(Control {
+        len: match (fence, release) {
+            (None, None) => 20,
+            (Some(_), None) => 24,
+            (Some(_), Some(_)) => 28,
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        },
         level: 1,
         kind: 1,
-        rights: [file.as_raw_fd(), fence.map_or(0, AsRawFd::as_raw_fd)],
-    };
+        rights: [
+            file.as_raw_fd(),
+            fence.map_or(0, AsRawFd::as_raw_fd),
+            release.map_or(0, AsRawFd::as_raw_fd),
+            0,
+        ],
+    })
+}
+
+pub fn send_with_fences(
+    mut socket: &UnixStream,
+    frame: &super::Frame,
+    file: &File,
+    fence: Option<&File>,
+    release: Option<&File>,
+) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    frame.write(&mut bytes)?;
+    let mut control = rights(file, fence, release)?;
     transfer(socket, &mut bytes[0], &mut control, true)?.ok_or(io::ErrorKind::WriteZero)?;
     socket.write_all(&bytes[1..])
 }
@@ -278,11 +312,85 @@ pub fn receive(socket: &UnixStream) -> io::Result<Option<(super::Frame, Option<F
 pub fn receive_with_fence(
     socket: &UnixStream,
 ) -> io::Result<Option<(super::Frame, Option<File>, Option<File>)>> {
+    let Some((frame, file, fence, extra)) = receive_with_fences(socket)? else {
+        return Ok(None);
+    };
+    if extra.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some((frame, file, fence)))
+}
+
+pub fn receive_with_fences(
+    socket: &UnixStream,
+) -> io::Result<Option<(super::Frame, Option<File>, Option<File>, Option<File>)>> {
     use std::io::Read;
     let mut byte = [0];
-    let Some([file, fence]) = transfer(socket, &mut byte[0], &mut Control::default(), false)?
+    let Some([file, fence, extra]) =
+        transfer(socket, &mut byte[0], &mut Control::default(), false)?
     else {
         return Ok(None);
     };
-    Ok(super::Frame::read(byte.as_slice().chain(socket))?.map(|frame| (frame, file, fence)))
+    Ok(super::Frame::read(byte.as_slice().chain(socket))?.map(|frame| (frame, file, fence, extra)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queued_rights_stay_with_their_first_byte() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let (dma, acquire, release) = (
+            seal(&[1]).unwrap(),
+            seal(&[2; 2]).unwrap(),
+            seal(&[3; 3]).unwrap(),
+        );
+        for (mut byte, second, third) in [
+            (3, Some(&acquire), Some(&release)),
+            (2, Some(&acquire), None),
+            (1, None, None),
+        ] {
+            transfer(
+                &tx,
+                &mut byte,
+                &mut rights(&dma, second, third).unwrap(),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        for expected in [3, 2, 1] {
+            let mut byte = 0;
+            let received = transfer(&rx, &mut byte, &mut Control::default(), false)
+                .unwrap()
+                .unwrap();
+            assert_eq!(byte, expected);
+            let sizes: Vec<_> = received
+                .into_iter()
+                .flatten()
+                .map(|fd| fd.metadata().unwrap().len())
+                .collect();
+            assert_eq!(sizes, (1..=u64::from(expected)).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn fourth_descriptor_is_rejected_even_when_it_fits_padding() {
+        let (tx, rx) = UnixStream::pair().unwrap();
+        let file = File::open("/dev/null").unwrap();
+        let mut control = Control {
+            len: 32,
+            level: 1,
+            kind: 1,
+            rights: [file.as_raw_fd(); 4],
+        };
+        transfer(&tx, &mut 1, &mut control, true).unwrap();
+        assert_eq!(
+            transfer(&rx, &mut 0, &mut Control::default(), false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 }

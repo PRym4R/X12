@@ -2,9 +2,9 @@
 
 ## Development sequence
 
-**Current work: stage 4a, GPU buffer transport.** The next protocol task is
-to accept producer and release fences in the same submission. Physical GPU
-validation remains open. See the [design overview](DESIGN.md) for the
+**Current work: stage 4a, GPU buffer transport.** Core 36 combines
+producer and release fences. VirtIO and physical GPU validation of the
+combined path remain open. See the [design overview](DESIGN.md) for the
 current data paths and [quick start](QUICKSTART.md) for a first build.
 
 Stages describe dependencies, independently of release and wire versions.
@@ -120,7 +120,9 @@ remain unverified. A checked item covers only its stated test.
 - [x] [Publish a KMS release fence](../protocol/draft-0.2.md#drm-release-fence-core-35)
   through a client-supplied binary DRM syncobj. Verify kernel waits, sync_file
   export, replacement, composition, VT pause and disconnect in the VM.
-- [ ] Combine acquire and release fences in one submission. Validate a GPU
+- [x] Combine [acquire and release fences](../protocol/draft-0.2.md#combined-fences-core-36)
+  in one submission through the Rust and C clients.
+- [ ] Run the combined VirtIO test with VGEM, then validate a GPU
   workload waiting on the release and reusing storage on physical hardware.
 - [ ] Validate EGL and Vulkan WSI separately with real clients.
 

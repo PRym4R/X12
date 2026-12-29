@@ -19,6 +19,22 @@ pub const CAP_PRIME_ACQUIRE: u32 = 524288;
 pub const PRIME_ACQUIRE: u16 = 34;
 pub const CAP_PRIME_SYNCOBJ: u32 = 1048576;
 pub const PRIME_SYNCOBJ: u16 = 35;
+pub const CAP_PRIME_FENCED: u32 = 2097152;
+pub const PRIME_FENCED: u16 = 36;
+
+/// Additional capability bits are explicit so older servers supporting
+/// both individual operations never receive a three-descriptor frame.
+pub fn prime_caps(op: u16) -> Option<u32> {
+    let tracked = CAP_PRIME | CAP_PRIME_RELEASE;
+    Some(match op {
+        PRIME_FLIP | PRIME_END => CAP_PRIME,
+        PRIME_TRACKED => tracked,
+        PRIME_ACQUIRE => tracked | CAP_PRIME_ACQUIRE,
+        PRIME_SYNCOBJ => tracked | CAP_PRIME_SYNCOBJ,
+        PRIME_FENCED => tracked | CAP_PRIME_ACQUIRE | CAP_PRIME_SYNCOBJ | CAP_PRIME_FENCED,
+        _ => return None,
+    })
+}
 pub const PRIME_RELEASE: u16 = 5;
 pub const SET_CLIPBOARD: u16 = 28;
 pub const GET_CLIPBOARD: u16 = 29;
@@ -171,4 +187,15 @@ mod tests {
             assert_eq!(f.data, [1, 2, 3, 4]);
         }
     }
+}
+
+#[test]
+fn combined_fences_require_independent_negotiation() {
+    let legacy = prime_caps(PRIME_ACQUIRE).unwrap() | prime_caps(PRIME_SYNCOBJ).unwrap();
+    assert_eq!(legacy & CAP_PRIME_FENCED, 0);
+    assert_eq!(prime_caps(36), Some(legacy | CAP_PRIME_FENCED));
+    assert_eq!(
+        prime_caps(PRIME_TRACKED),
+        Some(CAP_PRIME | CAP_PRIME_RELEASE)
+    );
 }

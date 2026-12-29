@@ -89,7 +89,19 @@ static void submit(X12 *c, unsigned phase, unsigned cookie) {
         assert(!drmSyncobjSignal(sync_card, sync, 1));
         assert(x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, out) == 2);
         assert(!drmSyncobjReset(sync_card, sync, 1));
-        rc = x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, out);
+        if (cookie == 12 && fence >= 0) {
+            assert(x12_prime_fenced(c, 1, dma, 800, 600, pitch, cookie, dma, out) == 2);
+            assert(x12_prime_fenced(c, 1, dma, 800, 600, pitch, cookie, fence, out) == 3);
+            X12Event event;
+            assert(x12_try_next_event(c, &event) == X12_AGAIN);
+            assert(drmSyncobjWait(sync_card, sync, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL) != 0);
+            assert(errno == ETIME);
+            puts("TIMEOUT");
+            assert(getchar() == '\n');
+            rc = x12_prime_fenced(c, 1, dma, 800, 600, pitch, cookie, fence, out);
+        } else {
+            rc = x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, out);
+        }
         close(out);
         direct = 1;
         assert(drmSyncobjWait(sync_card, sync, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL) != 0);
@@ -123,16 +135,18 @@ static void submit(X12 *c, unsigned phase, unsigned cookie) {
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2 || argc == 3);
+    assert(argc == 2 || argc == 3 || (argc == 4 && !strcmp(argv[2], "release")));
     setbuf(stdout, NULL);
     uint32_t caps;
     unsigned required = X12_CAP_PRIME | X12_CAP_PRIME_RELEASE;
-    if (argc == 3 && !strcmp(argv[2], "release")) {
+    if (argc >= 3 && !strcmp(argv[2], "release")) {
         sync_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
         assert(sync_card >= 0);
         required |= X12_CAP_PRIME_SYNCOBJ;
-    } else if (argc == 3) {
-        fence = atoi(argv[2]);
+    }
+    if (argc == 4 || (argc == 3 && sync_card < 0)) {
+        if (argc == 4) required |= X12_CAP_PRIME_FENCED;
+        fence = atoi(argv[argc - 1]);
         required |= X12_CAP_PRIME_ACQUIRE;
     }
     X12 *c = x12_connect_v02(argv[1], required, 0, &caps);

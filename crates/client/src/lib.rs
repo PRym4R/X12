@@ -427,15 +427,16 @@ impl Client {
         size: usize,
         file: Option<&std::fs::File>,
     ) -> Result<Vec<u8>, i32> {
-        self.call_with_fence(op, data, size, file, None)
+        self.call_with_fences(op, data, size, file, None, None)
     }
-    fn call_with_fence(
+    fn call_with_fences(
         &mut self,
         op: u16,
         data: Vec<u8>,
         size: usize,
         file: Option<&std::fs::File>,
         fence: Option<&std::fs::File>,
+        release: Option<&std::fs::File>,
     ) -> Result<Vec<u8>, i32> {
         if self.batch.busy() {
             return Err(-2);
@@ -455,8 +456,14 @@ impl Client {
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(file) = file {
-            x12_wire::shm::send_with_fence(self.socket.as_ref().ok_or(-1)?, &req, file, fence)
-                .map_err(|_| -1)?;
+            x12_wire::shm::send_with_fences(
+                self.socket.as_ref().ok_or(-1)?,
+                &req,
+                file,
+                fence,
+                release,
+            )
+            .map_err(|_| -1)?;
             return self.reply(seq, op, size);
         }
         req.write(&mut self.writer)

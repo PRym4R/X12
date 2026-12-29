@@ -73,6 +73,7 @@ impl Client {
             pitch,
             cookie,
             None,
+            None,
             x12_wire::PRIME_TRACKED,
         )
     }
@@ -98,7 +99,34 @@ impl Client {
             pitch,
             cookie,
             Some(fence),
+            None,
             x12_wire::PRIME_ACQUIRE,
+        )
+    }
+
+    /// Wait for a producer sync_file and publish retirement to a fresh empty DRM syncobj.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prime_fenced(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+        acquire: &std::fs::File,
+        release: &std::fs::File,
+    ) -> Result<(), i32> {
+        self.submit_tracked(
+            window,
+            file,
+            width,
+            height,
+            pitch,
+            cookie,
+            Some(acquire),
+            Some(release),
+            x12_wire::PRIME_FENCED,
         )
     }
 
@@ -122,6 +150,7 @@ impl Client {
             pitch,
             cookie,
             Some(release),
+            None,
             x12_wire::PRIME_SYNCOBJ,
         )
     }
@@ -136,6 +165,7 @@ impl Client {
         pitch: u32,
         cookie: u32,
         fence: Option<&std::fs::File>,
+        release: Option<&std::fs::File>,
         op: u16,
     ) -> Result<(), i32> {
         let extra = match op {
@@ -163,7 +193,7 @@ impl Client {
         .into_iter()
         .flat_map(u32::to_be_bytes)
         .collect();
-        self.call_with_fence(op, data, 0, Some(file), fence)
+        self.call_with_fences(op, data, 0, Some(file), fence, release)
             .map(|_| ())
     }
 

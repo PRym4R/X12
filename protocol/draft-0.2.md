@@ -42,6 +42,7 @@ Bit value 131072 enables experimental VirtIO fullscreen presentation.
 Bit value 262144 enables tracked VirtIO scanout with bit 131072.
 Bit value 524288 enables a Linux sync_file acquire fence with both PRIME bits.
 Bit value 1048576 enables DRM syncobj release fences with both PRIME bits.
+Bit value 2097152 enables combined fences with all four preceding PRIME bits.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -309,7 +310,7 @@ Negotiate 131072, 262144 and 524288 on a direct Linux x86-64 Unix socket.
 PrimeAcquire uses the 32-byte PrimeTracked body and the same release event.
 Attach one SCM_RIGHTS message with exactly two descriptors on the first
 byte, DMA-BUF first and sync_file second. The caller owns both descriptors.
-Only operations 34 and 35 accept a second descriptor. Truncated ancillary data
+Only operations 34 through 36 accept a second descriptor. Truncated ancillary data
 terminates the connection.
 
 The trusted producer may still be writing on submission. Its fence must
@@ -346,6 +347,28 @@ Do not infer release from submission success, disconnect or an expired
 wait. Abandon storage if completion is uncertain. The [wire test](../tests/prime-wire.py)
 uses CPU waits and exports sync_file descriptors on VirtIO. Waiting from
 a physical GPU queue remains untested.
+
+### Combined fences (core 36)
+
+PrimeFenced requires PRIME, PRIME_RELEASE, PRIME_ACQUIRE, PRIME_SYNCOBJ
+and PRIME_FENCED (2097152) on a direct Linux x86-64 Unix connection.
+Support for both individual operations alone does not enable core 36.
+Use the 32-byte PrimeTracked body with a nonzero cookie. Send exactly
+three borrowed descriptors in one SCM_RIGHTS message on the first byte,
+in this order.
+
+1. The DMA-BUF for scanout
+2. A producer sync_file covering every write to the frame
+3. A fresh, empty binary DRM syncobj for release
+
+Only core 36 accepts a third descriptor. Excess or truncated rights
+terminate the connection. Missing rights return 2 for a negotiated request.
+The server applies the core 34 acquire wait before queueing work, then
+uses the core 35 release path. The two-second acquire timeout returns 3.
+A rejected submission creates no release event or release fence. Producer
+writes can still be pending. Never fall back to an unfenced submission
+while they are pending. Success confirms presentation only. Follow the
+core 35 retirement rules and drain PrimeRelease before reusing storage.
 
 ## System-heap DMA-BUF snapshot
 

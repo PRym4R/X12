@@ -184,6 +184,12 @@ on a VirtIO device supporting atomic KMS and DRM syncobj. The client waits
 on the kernel object before reading the X12 event and verifies the exported
 sync_file. The VM test uses CPU waits. GPU queue waits remain untested.
 
+With both VGEM and atomic VirtIO available in the same disposable VM,
+run `python3 tests/prime-wire.py --disposable-vm --combined` to exercise
+[combined fences](protocol/draft-0.2.md#combined-fences-core-36). The
+client checks that an acquire timeout leaves the release object empty,
+then retries and waits for retirement after switching to composition.
+
 The test sets `X12_PRIME=virtio` only for its server. Use only with trusted
 local clients. One fullscreen window at 1:1 with a software fallback is
 required. Keyboard and pointer devices must be absent from the server
