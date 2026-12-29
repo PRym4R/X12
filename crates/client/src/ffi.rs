@@ -90,6 +90,98 @@ pub unsafe extern "C" fn x12_prime_flip(
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[no_mangle]
+pub unsafe extern "C" fn x12_prime_tracked(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    cookie: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).prime_tracked(window, &file, width, height, pitch, cookie)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_present_auto(
+    c: *mut Client,
+    window: u32,
+    image: u32,
+    fd: i32,
+    pitch: u32,
+    cookie: u32,
+    direct: *mut u32,
+) -> i32 {
+    if c.is_null() || direct.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    match (*c).present_auto(window, image, &file, pitch, cookie) {
+        Ok(value) => {
+            *direct = u32::from(value);
+            0
+        }
+        Err(code) => code,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_acquire(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    cookie: u32,
+    acquire_fd: i32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    let Ok(fence) = duplicate_fd(acquire_fd) else {
+        return 2;
+    };
+    (*c).prime_acquire(window, &file, width, height, pitch, cookie, &fence)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_syncobj(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+    cookie: u32,
+    release_fd: i32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    let Ok(release) = duplicate_fd(release_fd) else {
+        return 2;
+    };
+    (*c).prime_syncobj(window, &file, width, height, pitch, cookie, &release)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
 pub unsafe extern "C" fn x12_prime_end(c: *mut Client, window: u32) -> i32 {
     if c.is_null() {
         return -1;

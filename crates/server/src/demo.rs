@@ -111,13 +111,16 @@ pub fn render(
                 height: h as u32,
             })?;
         #[cfg(feature = "kms")]
-        if matches!(&fb, super::output::Output::Kms(_)) {
+        if let super::output::Output::Kms(card) = &mut fb {
             shared.lock().unwrap().kms_feedback = true;
             if mouse_path.is_none()
                 && keyboard_path.is_none()
                 && std::env::var("X12_PRIME").as_deref() == Ok("virtio")
             {
-                shared.lock().unwrap().prime = Some(prime_tx);
+                let capable = card.release_capable();
+                let mut d = shared.lock().unwrap();
+                d.prime_syncobj = capable;
+                d.prime = Some(prime_tx);
             }
         }
         shared.lock().unwrap().track_damage();
@@ -260,13 +263,13 @@ pub fn render(
     let columns: Vec<_> = (0..vw).map(|col| col * lw / vw).collect();
     eprintln!("X12 ready");
     #[cfg(feature = "kms")]
-    let mut direct = false;
+    let mut direct: Option<super::prime::Scanout> = None;
     #[cfg(feature = "kms")]
     let mut request: Option<super::prime::Request> = None;
     loop {
         let pos = (x as usize, y as usize);
         #[cfg(feature = "kms")]
-        if direct && repaint {
+        if direct.is_some() && repaint {
             full = true;
         }
         #[cfg(feature = "kms")]
@@ -373,7 +376,9 @@ pub fn render(
             previous = pos;
             #[cfg(feature = "kms")]
             {
-                direct = false;
+                if let Some(old) = direct.take() {
+                    old.release(&shared, 2);
+                }
             }
             full = false;
             repaint = false;
@@ -384,13 +389,18 @@ pub fn render(
                 Err(3)
             } else if !shared.lock().unwrap().prime_target(job.owner, job.window) {
                 Err(4)
-            } else if let Some((file, pitch)) = job.buffer {
+            } else if let Some((ref file, pitch)) = job.buffer {
                 if let super::output::Output::Kms(card) = &mut fb {
-                    if card.prime(&file, pitch)? {
-                        direct = true;
-                        Ok(())
+                    let next = super::prime::Scanout::new(&job, file)?;
+                    if direct.as_ref().is_some_and(|old| old.conflicts(&next)) {
+                        Err(2)
+                    } else if let Err(code) = card.prime(file, pitch, job.release.as_ref())? {
+                        Err(code)
                     } else {
-                        Err(1)
+                        if let Some(old) = direct.replace(next) {
+                            old.release(&shared, 1);
+                        }
+                        Ok(())
                     }
                 } else {
                     Err(1)
@@ -467,6 +477,10 @@ pub fn render(
                     }
                     if c.active {
                         fb.pause()?;
+                        #[cfg(feature = "kms")]
+                        if let Some(old) = direct.take() {
+                            old.release(&shared, 3);
+                        }
                     }
                     if !c.handle(code)? {
                         return Ok(());
@@ -475,6 +489,13 @@ pub fn render(
                         return Err(io::Error::other(
                             "Framebuffer mode changed during VT switch",
                         ));
+                    }
+                    #[cfg(feature = "kms")]
+                    if c.active && shared.lock().unwrap().prime.is_some() {
+                        if let super::output::Output::Kms(card) = &mut fb {
+                            let capable = card.release_capable();
+                            shared.lock().unwrap().prime_syncobj = capable;
+                        }
                     }
                     if c.active {
                         keyboard = keys_device.as_ref().map(|d| d.acquire()).transpose()?;

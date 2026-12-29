@@ -49,8 +49,9 @@ archive with the tested Python and zlib, not to compiled binaries.
   [SDL2 driver](docs/SDL2.md) requires relinking and supports multiple
   software windows per process and the focused UTF-8 clipboard.
 - [VirtIO direct scanout](protocol/draft-0.2.md#virtio-direct-scanout) is an
-  opt-in KMS experiment for trusted local clients. GPU rendering, explicit
-  fences and X11 compatibility remain open.
+  opt-in KMS experiment for trusted local clients. It supports a Linux
+  sync_file acquire fence or a DRM syncobj release fence in separate submission
+  modes. GPU rendering, combined fences and X11 compatibility remain open.
 
 ## Maintainer handoff
 

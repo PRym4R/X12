@@ -446,24 +446,35 @@ fn serve_transport(
         local |= dma::capability();
         #[cfg(feature = "kms")]
         if kms && session.display.lock().unwrap().prime.is_some() {
-            local |= x12_wire::CAP_PRIME;
+            local |=
+                x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE | x12_wire::CAP_PRIME_ACQUIRE;
+            if session.display.lock().unwrap().prime_syncobj {
+                local |= x12_wire::CAP_PRIME_SYNCOBJ;
+            }
         }
         local
     } else {
         shm
     };
     loop {
-        let mut read_stream = || Frame::read(&mut input).map(|f| f.map(|frame| (frame, None)));
+        let mut read_stream =
+            || Frame::read(&mut input).map(|f| f.map(|frame| (frame, None, None::<std::fs::File>)));
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let next = if let Some(sock) = socket.filter(|_| negotiated.unwrap_or(0) & shm != 0) {
-            x12_wire::shm::receive(sock)?
+            x12_wire::shm::receive_with_fence(sock)?
         } else {
             read_stream()?
         };
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let next = (read_stream)()?;
-        let Some((mut f, file)) = next else { break };
+        let Some((mut f, file, fence)) = next else {
+            break;
+        };
+        if fence.is_some() && !matches!(f.minor, x12_wire::PRIME_ACQUIRE | x12_wire::PRIME_SYNCOBJ)
+        {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
         if file.is_some()
             && (f.major != 0
                 || !matches!(
@@ -473,6 +484,9 @@ fn serve_transport(
                         | x12_wire::BIND32
                         | x12_wire::IMPORT_DMA
                         | x12_wire::PRIME_FLIP
+                        | x12_wire::PRIME_TRACKED
+                        | x12_wire::PRIME_ACQUIRE
+                        | x12_wire::PRIME_SYNCOBJ
                 ))
         {
             return Err(io::ErrorKind::InvalidData.into());
@@ -550,12 +564,33 @@ fn serve_transport(
         } else {
             match (negotiated, f.minor) {
                 #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
-                (Some(bits), x12_wire::PRIME_FLIP | x12_wire::PRIME_END)
-                    if bits & x12_wire::CAP_PRIME != 0 =>
+                (
+                    Some(bits),
+                    x12_wire::PRIME_FLIP
+                    | x12_wire::PRIME_END
+                    | x12_wire::PRIME_TRACKED
+                    | x12_wire::PRIME_ACQUIRE
+                    | x12_wire::PRIME_SYNCOBJ,
+                ) if bits & x12_wire::CAP_PRIME != 0
+                    && (f.minor != x12_wire::PRIME_SYNCOBJ
+                        || bits & x12_wire::CAP_PRIME_SYNCOBJ != 0)
+                    && (f.minor != x12_wire::PRIME_ACQUIRE
+                        || bits & x12_wire::CAP_PRIME_ACQUIRE != 0)
+                    && (!matches!(
+                        f.minor,
+                        x12_wire::PRIME_TRACKED | x12_wire::PRIME_ACQUIRE | x12_wire::PRIME_SYNCOBJ
+                    ) || bits & x12_wire::CAP_PRIME_RELEASE != 0) =>
                 {
-                    prime::submit(&session, port.as_ref(), f.minor, &f.data, file)?
+                    prime::submit(&session, port.as_ref(), f.minor, &f.data, file, fence)?
                 }
-                (_, x12_wire::PRIME_FLIP | x12_wire::PRIME_END) => Err(1),
+                (
+                    _,
+                    x12_wire::PRIME_FLIP
+                    | x12_wire::PRIME_END
+                    | x12_wire::PRIME_TRACKED
+                    | x12_wire::PRIME_ACQUIRE
+                    | x12_wire::PRIME_SYNCOBJ,
+                ) => Err(1),
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
                 (Some(bits), x12_wire::IMPORT_DMA)
                     if bits & x12_wire::CAP_DMA_SYSTEM != 0

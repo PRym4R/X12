@@ -194,7 +194,7 @@ fn transfer(
     byte: &mut u8,
     control: &mut Control,
     send: bool,
-) -> io::Result<Option<Option<File>>> {
+) -> io::Result<Option<[Option<File>; 2]>> {
     let mut iov = Iovec { base: byte, len: 1 };
     loop {
         let mut msg = Msg {
@@ -223,16 +223,19 @@ fn transfer(
             }
             return Err(e);
         }
-        let mut received = None;
+        let mut received = [None, None];
         if !send {
             // Space for only one cmsghdr. Linux closes truncated excess rights.
             if msg.space >= 20 && control.level == 1 && control.kind == 1 {
                 // SAFETY: each complete SCM_RIGHTS entry is a newly installed fd.
-                for &fd in &control.rights[..(control.len.min(msg.space) - 16) / 4] {
-                    received = Some(unsafe { File::from_raw_fd(fd) });
+                let count = control.len.min(msg.space).saturating_sub(16) / 4;
+                for (slot, &fd) in received.iter_mut().zip(&control.rights[..count]) {
+                    *slot = Some(unsafe { File::from_raw_fd(fd) });
                 }
             }
-            if msg.flags & 8 != 0 || (msg.space != 0 && (received.is_none() || control.len != 20)) {
+            if msg.flags & 8 != 0
+                || (msg.space != 0 && (received[0].is_none() || !matches!(control.len, 20 | 24)))
+            {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
@@ -240,24 +243,46 @@ fn transfer(
     }
 }
 
-pub fn send(mut socket: &UnixStream, frame: &super::Frame, file: &File) -> io::Result<()> {
+pub fn send(socket: &UnixStream, frame: &super::Frame, file: &File) -> io::Result<()> {
+    send_with_fence(socket, frame, file, None)
+}
+
+pub fn send_with_fence(
+    mut socket: &UnixStream,
+    frame: &super::Frame,
+    file: &File,
+    fence: Option<&File>,
+) -> io::Result<()> {
     let mut bytes = Vec::new();
     frame.write(&mut bytes)?;
     let mut control = Control {
-        len: 20,
+        len: if fence.is_some() { 24 } else { 20 },
         level: 1,
         kind: 1,
-        rights: [file.as_raw_fd(), 0],
+        rights: [file.as_raw_fd(), fence.map_or(0, AsRawFd::as_raw_fd)],
     };
     transfer(socket, &mut bytes[0], &mut control, true)?.ok_or(io::ErrorKind::WriteZero)?;
     socket.write_all(&bytes[1..])
 }
 
 pub fn receive(socket: &UnixStream) -> io::Result<Option<(super::Frame, Option<File>)>> {
-    use std::io::Read;
-    let mut byte = [0];
-    let Some(file) = transfer(socket, &mut byte[0], &mut Control::default(), false)? else {
+    let Some((frame, file, fence)) = receive_with_fence(socket)? else {
         return Ok(None);
     };
-    Ok(super::Frame::read(byte.as_slice().chain(socket))?.map(|frame| (frame, file)))
+    if fence.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some((frame, file)))
+}
+
+pub fn receive_with_fence(
+    socket: &UnixStream,
+) -> io::Result<Option<(super::Frame, Option<File>, Option<File>)>> {
+    use std::io::Read;
+    let mut byte = [0];
+    let Some([file, fence]) = transfer(socket, &mut byte[0], &mut Control::default(), false)?
+    else {
+        return Ok(None);
+    };
+    Ok(super::Frame::read(byte.as_slice().chain(socket))?.map(|frame| (frame, file, fence)))
 }

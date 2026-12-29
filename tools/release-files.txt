@@ -59,7 +59,6 @@ docs/DESIGN.md
 docs/display.png
 docs/editor.png
 docs/PERFORMANCE.md
-docs/REVIEW_BRIEF.md
 docs/ROADMAP.md
 examples/decor.c
 examples/dockwm.c

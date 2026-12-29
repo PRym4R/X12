@@ -31,7 +31,9 @@ The [event probe](../tests/sdl2_events.c) runs against a temporary
 headless server. The [harness](../tests/sdl2.py) checks the active driver
 name, click and drag state, hover, wheel deltas, key repeats and releases,
 acute composition, Russian input, server-initiated
-resize, 1x/2x backing images and Escape. This optional suite is separate
+resize, 1x/2x backing images and Escape. It also alternates updates between
+two windows, closes one while the other stays interactive, and transfers
+UTF-8 clipboard text between separate processes. This optional suite is separate
 from the offline core tests. Use `make sdl2 SDL2_ARCHIVE=target/sdl2.tar.gz`
 to build without running the probe.
 
@@ -76,6 +78,11 @@ two SDL processes and clears it from the receiving process.
 Older servers retain SDL's process-local fallback.
 
 ## Current limits
+
+The [VirtIO scanout test](../tests/prime-wire.py) uses a separate C client.
+SDL2 still presents software surfaces. The PRIME submission and fence
+APIs described in the [design overview](DESIGN.md) are not enabled by
+selecting `SDL_VIDEODRIVER=x12`.
 
 - Multiple software windows share one connection. Each has its own SDL
   framebuffer. Full XRGB8888 uploads reuse one staging image and shared

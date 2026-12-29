@@ -5,6 +5,30 @@ use std::os::{
 };
 
 impl Client {
+    /// Try tracked scanout for the dimensions of the prepared fallback image.
+    /// True means wait for release. False means ordinary Present succeeded.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn present_auto(
+        &mut self,
+        window: u32,
+        image: u32,
+        file: &std::fs::File,
+        pitch: u32,
+        cookie: u32,
+    ) -> Result<bool, i32> {
+        if cookie == 0 {
+            return Err(2);
+        }
+        let (_, width, height) = self.image.filter(|v| v.0 == image).ok_or(4)?;
+        match self.prime_tracked(window, file, width, height, pitch, cookie) {
+            Ok(()) => Ok(true),
+            // Unsupported path or scene no longer eligible. Never retry a
+            // malformed request, a busy queue or an ambiguous transport error.
+            Err(1 | 4) => self.present(window, image).map(|_| false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Submit a complete, immutable VirtIO XRGB8888 scanout buffer.
     /// Reuse only after a later successful replacement or prime_end.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -26,6 +50,120 @@ impl Client {
             .flat_map(u32::to_be_bytes)
             .collect();
         self.call_transport(x12_wire::PRIME_FLIP, data, 0, Some(file))
+            .map(|_| ())
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    /// A successful submission produces one release event (kind 18) after
+    /// retirement. Use a unique nonzero cookie for each outstanding frame.
+    pub fn prime_tracked(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+    ) -> Result<(), i32> {
+        self.submit_tracked(
+            window,
+            file,
+            width,
+            height,
+            pitch,
+            cookie,
+            None,
+            x12_wire::PRIME_TRACKED,
+        )
+    }
+
+    /// Submit with a Linux sync_file acquire fence. The release event still
+    /// governs reuse. A timeout does not imply producer completion.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prime_acquire(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+        fence: &std::fs::File,
+    ) -> Result<(), i32> {
+        self.submit_tracked(
+            window,
+            file,
+            width,
+            height,
+            pitch,
+            cookie,
+            Some(fence),
+            x12_wire::PRIME_ACQUIRE,
+        )
+    }
+
+    /// Submit completed pixels and a fresh binary DRM syncobj for retirement.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub fn prime_syncobj(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+        release: &std::fs::File,
+    ) -> Result<(), i32> {
+        self.submit_tracked(
+            window,
+            file,
+            width,
+            height,
+            pitch,
+            cookie,
+            Some(release),
+            x12_wire::PRIME_SYNCOBJ,
+        )
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn submit_tracked(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+        cookie: u32,
+        fence: Option<&std::fs::File>,
+        op: u16,
+    ) -> Result<(), i32> {
+        let extra = match op {
+            x12_wire::PRIME_ACQUIRE => x12_wire::CAP_PRIME_ACQUIRE,
+            x12_wire::PRIME_SYNCOBJ => x12_wire::CAP_PRIME_SYNCOBJ,
+            _ => 0,
+        };
+        let required = x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE | extra;
+        if self.socket.is_none() || self.capabilities().unwrap_or_default() & required != required {
+            return Err(1);
+        }
+        if cookie == 0 {
+            return Err(2);
+        }
+        let data = [
+            window,
+            width,
+            height,
+            x12_wire::XRGB8888,
+            pitch,
+            0,
+            0,
+            cookie,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        self.call_with_fence(op, data, 0, Some(file), fence)
             .map(|_| ())
     }
 

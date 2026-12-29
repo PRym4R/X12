@@ -1,15 +1,52 @@
 /* Separate process using the installed-style X12 C API, no server internals. */
 #include <assert.h>
+#include <errno.h>
+#include <time.h>
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
+#include <linux/sync_file.h>
+#include <string.h>
 #include <unistd.h>
 #include <xf86drm.h>
 #include <xf86drmMode.h>
 #include <x12.h>
 
-static void submit(X12 *c, unsigned phase) {
+static int fence = -1;
+static int sync_card = -1;
+static uint32_t sync_handles[16];
+
+static void released(X12 *c, unsigned cookie, unsigned reason) {
+    X12Event event;
+    if (sync_card >= 0) {
+        /* Wait independently of the protocol event and socket reader. */
+        struct timespec now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        int64_t deadline = (now.tv_sec + 5) * 1000000000LL + now.tv_nsec;
+        assert(!drmSyncobjWait(sync_card, &sync_handles[cookie], 1, deadline,
+                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL));
+    }
+    assert(!x12_next_event(c, &event));
+    assert(event.type == X12_PRIME_RELEASE && event.window == 1);
+    assert(event.a == cookie && event.b == reason);
+    if (sync_card >= 0) {
+        uint32_t *handle = &sync_handles[cookie];
+        assert(!drmSyncobjWait(sync_card, handle, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL));
+        int fd;
+        assert(!drmSyncobjExportSyncFile(sync_card, *handle, &fd));
+        struct sync_file_info info = {0};
+        assert(!ioctl(fd, SYNC_IOC_FILE_INFO, &info) && info.status == 1);
+        fprintf(stderr, "Released cookie=%u reason=%u fence=%.*s\n", cookie, reason, 32, info.name);
+        close(fd);
+        assert(!drmSyncobjDestroy(sync_card, *handle));
+    }
+    assert(x12_try_next_event(c, &event) == X12_AGAIN);
+}
+
+static void submit(X12 *c, unsigned phase, unsigned cookie) {
     int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     uint32_t handle, pitch;
     uint64_t size, offset;
@@ -28,23 +65,78 @@ static void submit(X12 *c, unsigned phase) {
     int dma;
     assert(!drmPrimeHandleToFD(card, handle, O_CLOEXEC | O_RDWR, &dma));
     close(card);
+    uint32_t direct = 99;
+    if (cookie == 15) {
+        assert(!x12_fill(c, 1, 0, 0, 800, 600, 0x1a6555));
+        assert(!x12_present_auto(c, 1, 1, dma, pitch, cookie, &direct));
+        assert(direct == 0);
+        close(dma);
+        puts("COMPOSED");
+        assert(getchar() == '\n');
+        return;
+    }
     assert(x12_prime_flip(c, 2, dma, 800, 600, pitch) == 4);
     assert(x12_prime_flip(c, 1, dma, 799, 600, pitch) == 2);
     assert(x12_prime_flip(c, 1, dma, 800, 600, 3196) == 2);
-    int rc = x12_prime_flip(c, 1, dma, 800, 600, pitch);
+    assert(x12_present_auto(c, 1, 1, dma, 3196, 99, &direct) == 2 && direct == 99);
+    int rc;
+    if (sync_card >= 0 && cookie) {
+        uint32_t *sync = &sync_handles[cookie];
+        int out;
+        assert(!drmSyncobjCreate(sync_card, 0, sync));
+        assert(!drmSyncobjHandleToFD(sync_card, *sync, &out));
+        assert(x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, dma) == 2);
+        assert(!drmSyncobjSignal(sync_card, sync, 1));
+        assert(x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, out) == 2);
+        assert(!drmSyncobjReset(sync_card, sync, 1));
+        rc = x12_prime_syncobj(c, 1, dma, 800, 600, pitch, cookie, out);
+        close(out);
+        direct = 1;
+        assert(drmSyncobjWait(sync_card, sync, 1, 0, DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL) != 0);
+        assert(errno == ETIME);
+    } else if (cookie == 12 && fence >= 0) {
+        assert(x12_prime_acquire(c, 1, dma, 800, 600, pitch, cookie, dma) == 2);
+        assert(x12_prime_acquire(c, 1, dma, 800, 600, pitch, cookie, fence) == 3);
+        X12Event event;
+        assert(x12_try_next_event(c, &event) == X12_AGAIN);
+        puts("TIMEOUT");
+        assert(getchar() == '\n');
+        rc = x12_prime_acquire(c, 1, dma, 800, 600, pitch, cookie, fence);
+        direct = 1;
+    } else {
+        rc = cookie ? x12_present_auto(c, 1, 1, dma, pitch, cookie, &direct)
+                    : x12_prime_flip(c, 1, dma, 800, 600, pitch);
+    }
     if (rc) fprintf(stderr, "PRIME error %d\n", rc);
     assert(!rc);
+    if (cookie) {
+        assert(direct == 1);
+        assert(x12_prime_tracked(c, 1, dma, 800, 600, pitch, cookie+100) == 2);
+        assert(!x12_sync(c));
+        if (cookie == 12) released(c, 11, X12_PRIME_REPLACED);
+        X12Event e;
+        assert(x12_try_next_event(c, &e) == X12_AGAIN);
+    }
     close(dma);
     printf("PRIME %u\n", phase);
     assert(getchar() == '\n');
 }
 
 int main(int argc, char **argv) {
-    assert(argc == 2);
+    assert(argc == 2 || argc == 3);
     setbuf(stdout, NULL);
     uint32_t caps;
-    X12 *c = x12_connect_v02(argv[1], X12_CAP_PRIME, 0, &caps);
-    assert(c && caps == X12_CAP_PRIME);
+    unsigned required = X12_CAP_PRIME | X12_CAP_PRIME_RELEASE;
+    if (argc == 3 && !strcmp(argv[2], "release")) {
+        sync_card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
+        assert(sync_card >= 0);
+        required |= X12_CAP_PRIME_SYNCOBJ;
+    } else if (argc == 3) {
+        fence = atoi(argv[2]);
+        required |= X12_CAP_PRIME_ACQUIRE;
+    }
+    X12 *c = x12_connect_v02(argv[1], required, 0, &caps);
+    assert(c && caps == required);
     assert(!x12_create_window(c, 1, 0, 0, 800, 600));
     assert(x12_prime_end(c, 1) == 4);
     assert(!x12_create_image(c, 1, 800, 600));
@@ -53,12 +145,32 @@ int main(int argc, char **argv) {
     assert(!x12_create_window(c, 2, 0, 0, 32, 32));
     assert(x12_prime_end(c, 1) == 4);
     assert(!x12_destroy_window(c, 2));
-    submit(c, 0);
-    submit(c, 1);
+    submit(c, 0, 11);
+    submit(c, 1, 12);
     assert(!x12_prime_end(c, 1));
+    released(c, 12, X12_PRIME_COMPOSED);
     puts("SOFTWARE");
     assert(getchar() == '\n');
-    submit(c, 0);
+    submit(c, 0, 13);
+    released(c, 13, X12_PRIME_COMPOSED);
+    assert(x12_prime_end(c, 1) == 4);
+    puts("OVERLAP");
+    assert(getchar() == '\n');
+    submit(c, 0, 15);
+    submit(c, 1, 14);
+    released(c, 14, X12_PRIME_PAUSED);
+    puts("PAUSED");
+    assert(getchar() == '\n');
+    submit(c, 0, sync_card >= 0 ? 10 : 0);
     x12_close(c);
+    if (sync_card >= 0) {
+        struct timespec now;
+        assert(!clock_gettime(CLOCK_MONOTONIC, &now));
+        int64_t deadline = (now.tv_sec + 5) * 1000000000LL + now.tv_nsec;
+        assert(!drmSyncobjWait(sync_card, &sync_handles[10], 1, deadline,
+                               DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL));
+        assert(!drmSyncobjDestroy(sync_card, sync_handles[10]));
+        close(sync_card);
+    }
     return 0;
 }

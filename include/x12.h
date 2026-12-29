@@ -76,11 +76,36 @@ enum { X12_CAP_PIXELS32=256, X12_XRGB8888=1, X12_ARGB8888=2 };
 enum { X12_CAP_DMA_SYSTEM=65536 };
 #if defined(__linux__) && defined(__x86_64__)
 enum { X12_CAP_PRIME=131072 };
+enum { X12_CAP_PRIME_RELEASE=262144, X12_PRIME_RELEASE=18 };
+enum { X12_CAP_PRIME_ACQUIRE=524288 };
+enum { X12_CAP_PRIME_SYNCOBJ=1048576 };
+/** Require PRIME, PRIME_RELEASE and PRIME_SYNCOBJ. Finish rendering first.
+ * Pass a fresh empty DRM binary syncobj fd per frame. Wait with WAIT_FOR_SUBMIT.
+ * The replacement commit supplies the release fence. Both fds are borrowed. */
+int x12_prime_syncobj(X12 *, uint32_t window, int fd, uint32_t width,
+                      uint32_t height, uint32_t pitch, uint32_t cookie, int release_fd);
+/** Require PRIME, PRIME_RELEASE and PRIME_ACQUIRE. Borrow a DMA-BUF and a
+ * Linux sync_file. Wait for PRIME_RELEASE after success. A timeout (3)
+ * rejects this frame and does not establish producer completion. */
+int x12_prime_acquire(X12 *, uint32_t window, int fd, uint32_t width,
+                      uint32_t height, uint32_t pitch, uint32_t cookie, int acquire_fd);
+enum { X12_PRIME_REPLACED=1, X12_PRIME_COMPOSED=2, X12_PRIME_PAUSED=3 };
+/** Require PRIME and PRIME_RELEASE. Use a unique nonzero cookie. Wait for
+ * X12_PRIME_RELEASE (a=cookie, b=reason) before writing the buffer again.
+ * Drain events even if another window has obscured the fullscreen window. */
+int x12_prime_tracked(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height,
+                      uint32_t pitch, uint32_t cookie);
 /** Experimental fullscreen VirtIO scanout. Present a software fallback first.
  * Borrow fd for this call. Keep storage immutable until the NEXT successful
  * replacement or end. A failed call does not authorize reuse. */
 int x12_prime_flip(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height, uint32_t pitch);
 int x12_prime_end(X12 *, uint32_t window);
+/** Use a prepared software image matching the DMA-BUF dimensions.
+ * On success direct=1 requires a PRIME_RELEASE event before reuse.
+ * With direct=0 ordinary Present succeeded and no release will follow
+ * for this submission. On error direct is unchanged. */
+int x12_present_auto(X12 *, uint32_t window, uint32_t image, int fd,
+                     uint32_t pitch, uint32_t cookie, uint32_t *direct);
 /** Requires PIXELS32 and DMA_SYSTEM on a local Unix socket. Snapshot a
  * complete linear system-heap DMA-BUF into an existing image. Offset and
  * stride are byte counts, modifier must be zero. Caller owns fd. Complete

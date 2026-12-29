@@ -18,6 +18,15 @@ presents the image, verifies its center pixel and closes automatically.
 The separate Python landscape example saves a 640 by 400 image to
 `target/display.png`. Neither example opens a host desktop window.
 
+## Choose the next test
+
+| Goal | Test | What to check |
+| --- | --- | --- |
+| Check the core offline | `make test` | Rust tests, 14 integration suites, a snapshot and a release build |
+| Validate the distribution | `sh tests/package-install.sh` | Checksums, a clean build, installed binaries and uninstall |
+| Run SDL applications | [SDL2 guide](SDL2.md) | Two windows, focus, scaling and UTF-8 clipboard transfers |
+| Exercise direct scanout | [KMS guide](../README.md#optional-drmkms-output-linux-x86-64) | Use an idle disposable VM with DRM and VT access |
+
 ## Keep the window alive
 
 Run `make` to build the release binaries and C example. Start the server in

@@ -147,7 +147,7 @@ two four-color patterns, a solid blue screen and the original console.
 The test checks active framebuffer IDs and restoration. It bypasses the
 X12 wire protocol. It does not measure GPU rendering or copies inside QEMU.
 
-**End-to-end PRIME test.** In the same disposable VM, use an idle tty1
+**End-to-end PRIME test.** In the same disposable VM, use idle tty1 and tty2
 with debugfs mounted. This launches the actual X12 server and a separate
 [C client](tests/prime-client.c). Run as a user with DRM and VT access.
 
@@ -160,6 +160,30 @@ python3 tests/prime-wire.py --disposable-vm
 ```
 
 Add `--capture` to hold each frame for three seconds for host screenshots.
+The test opens a second application, checks automatic composition and
+return to direct scanout, then switches to tty2 and back. It checks
+[buffer release events](protocol/draft-0.2.md#tracked-scanout-core-33)
+before the producer can reuse storage. The client supplies its own
+software fallback image for overlap.
+
+To exercise [explicit acquire fences](protocol/draft-0.2.md#explicit-acquire-fence-core-34),
+load the vgem module in the disposable VM. The test expects VirtIO on
+card0 and VGEM on card1. It uses a real Linux sync_file with a test-controlled
+signal to check timeout, continued service to a second client and a delayed flip.
+The test frames are CPU-drawn in QEMU. Physical GPU rendering, synchronization
+under hardware load and end-to-end zero-copy remain unverified.
+
+```sh
+modprobe vgem
+python3 tests/prime-wire.py --disposable-vm --acquire
+```
+
+Run `python3 tests/prime-wire.py --disposable-vm --release` separately
+to check [release fences](protocol/draft-0.2.md#drm-release-fence-core-35)
+on a VirtIO device supporting atomic KMS and DRM syncobj. The client waits
+on the kernel object before reading the X12 event and verifies the exported
+sync_file. The VM test uses CPU waits. GPU queue waits remain untested.
+
 The test sets `X12_PRIME=virtio` only for its server. Use only with trusted
 local clients. One fullscreen window at 1:1 with a software fallback is
 required. Keyboard and pointer devices must be absent from the server

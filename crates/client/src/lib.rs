@@ -234,6 +234,27 @@ impl Client {
         }
     }
     fn event(&self, f: Frame) -> Result<Option<Event>, i32> {
+        if f.major == 2 && f.minor == x12_wire::PRIME_RELEASE {
+            let required = x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE;
+            if f.kind != 3
+                || self.seq == 0
+                || f.seq != self.seq
+                || f.data.len() != 12
+                || self.capabilities().unwrap_or_default() & required != required
+            {
+                return Err(-1);
+            }
+            let (window, a, b) = (word(&f.data), word(&f.data[4..]), word(&f.data[8..]));
+            if window == 0 || a == 0 || !(1..=3).contains(&b) {
+                return Err(-1);
+            }
+            return Ok(Some(Event {
+                kind: 18,
+                window,
+                a,
+                b,
+            }));
+        }
         if f.kind == 3
             && f.major == 3
             && f.minor == 1
@@ -406,6 +427,16 @@ impl Client {
         size: usize,
         file: Option<&std::fs::File>,
     ) -> Result<Vec<u8>, i32> {
+        self.call_with_fence(op, data, size, file, None)
+    }
+    fn call_with_fence(
+        &mut self,
+        op: u16,
+        data: Vec<u8>,
+        size: usize,
+        file: Option<&std::fs::File>,
+        fence: Option<&std::fs::File>,
+    ) -> Result<Vec<u8>, i32> {
         if self.batch.busy() {
             return Err(-2);
         }
@@ -424,7 +455,8 @@ impl Client {
         };
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let Some(file) = file {
-            x12_wire::shm::send(self.socket.as_ref().ok_or(-1)?, &req, file).map_err(|_| -1)?;
+            x12_wire::shm::send_with_fence(self.socket.as_ref().ok_or(-1)?, &req, file, fence)
+                .map_err(|_| -1)?;
             return self.reply(seq, op, size);
         }
         req.write(&mut self.writer)
@@ -752,6 +784,38 @@ mod tests {
         }
         Client::open_v02(io::Cursor::new(buf), io::sink(), bits, 0)
     }
+    #[test]
+    fn prime_release_requires_negotiation_cookie_and_known_reason() {
+        let bits = x12_wire::CAP_PRIME | x12_wire::CAP_PRIME_RELEASE;
+        let frame = |cookie, reason| Frame {
+            kind: 3,
+            major: 2,
+            minor: 5,
+            seq: 1,
+            time: 0,
+            data: [4u32, cookie, reason]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect(),
+        };
+        let c = stream(bits, 12, &[]).unwrap();
+        assert_eq!(
+            c.event(frame(7, 2)),
+            Ok(Some(Event {
+                kind: 18,
+                window: 4,
+                a: 7,
+                b: 2
+            }))
+        );
+        assert!(c.event(frame(0, 2)).is_err());
+        assert!(c.event(frame(8, 4)).is_err());
+        assert!(stream(x12_wire::CAP_PRIME, 12, &[])
+            .unwrap()
+            .event(frame(7, 1))
+            .is_err());
+    }
+
     #[test]
     fn stalled_sync_cannot_reuse_sequence() {
         let mut c = stream(0, 12, &[]).unwrap();

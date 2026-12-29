@@ -103,6 +103,8 @@ pub mod kms {
         fn x12_kms_stop(output: *mut c_void) -> i32;
         fn x12_kms_flip(output: *mut c_void) -> i32;
         fn x12_kms_prime_flip(output: *mut c_void, fd: i32, pitch: u32) -> i32;
+        fn x12_kms_release_capable(output: *mut c_void) -> i32;
+        fn x12_kms_prime_release(output: *mut c_void, fd: i32, pitch: u32, sync: i32) -> i32;
         fn x12_kms_copy(output: *mut c_void, offset: usize, bytes: *const u8, len: usize) -> i32;
     }
     pub struct Card {
@@ -150,13 +152,34 @@ pub mod kms {
             }
             Ok(())
         }
-        pub fn prime(&mut self, file: &File, pitch: u32) -> io::Result<bool> {
+        pub fn release_capable(&mut self) -> bool {
+            self.active
+                .as_ref()
+                .is_some_and(|(_, ptr)| unsafe { x12_kms_release_capable(ptr.as_ptr()) != 0 })
+        }
+        pub fn prime(
+            &mut self,
+            file: &File,
+            pitch: u32,
+            release: Option<&File>,
+        ) -> io::Result<Result<(), u32>> {
             let (_, ptr) = self.active.as_ref().ok_or(io::ErrorKind::NotConnected)?;
-            let error = unsafe { x12_kms_prime_flip(ptr.as_ptr(), file.as_raw_fd(), pitch) };
+            let error = unsafe {
+                match release {
+                    Some(sync) => x12_kms_prime_release(
+                        ptr.as_ptr(),
+                        file.as_raw_fd(),
+                        pitch,
+                        sync.as_raw_fd(),
+                    ),
+                    None => x12_kms_prime_flip(ptr.as_ptr(), file.as_raw_fd(), pitch),
+                }
+            };
             match error {
-                0 => Ok(true),
+                0 => Ok(Ok(())),
+                9 => Ok(Err(2)),
                 // ENODEV, EINVAL, ENOSYS and EOPNOTSUPP before submission.
-                19 | 22 | 38 | 95 => Ok(false),
+                19 | 22 | 38 | 95 => Ok(Err(1)),
                 _ => Err(io::Error::from_raw_os_error(error)),
             }
         }

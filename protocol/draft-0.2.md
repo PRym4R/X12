@@ -39,6 +39,9 @@ Bit value 16384 enables input transitions, hover and wheel events with input (2)
 Bit value 32768 enables the text clipboard with input (2).
 Bit value 65536 enables system-heap DMA-BUF snapshots with Pixels32 (256).
 Bit value 131072 enables experimental VirtIO fullscreen presentation.
+Bit value 262144 enables tracked VirtIO scanout with bit 131072.
+Bit value 524288 enables a Linux sync_file acquire fence with both PRIME bits.
+Bit value 1048576 enables DRM syncobj release fences with both PRIME bits.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -264,7 +267,85 @@ indicates an inactive VT or busy queue. Error 4 indicates an ineligible
 window or owner. A fatal display error can terminate the session.
 Direct frames bypass composition and readback. Software snapshot reads
 still return the last ordinary presentation. A repaint, VT return or
-disconnect restores software composition. No early-release event is sent.
+disconnect restores software composition. Core 31 never requests a release event.
+
+### Tracked scanout (core 33)
+
+Negotiate both 131072 and 262144. PrimeTracked uses the PrimeFlip payload
+followed by a big-endian nonzero u32 cookie and the same descriptor rules.
+The cookie identifies one submission and must remain unique until its
+release is consumed. Use distinct storage for successive submissions.
+Resubmitting the active DMA-BUF or reusing its active cookie returns 2.
+A rejection does not create a release obligation. A success reply confirms
+presentation. Keep the storage immutable until the corresponding release.
+
+PrimeRelease is an event with major 2, minor 5 and three big-endian u32
+words (window, cookie, reason). The client library reports kind 18 with
+a=cookie and b=reason. The display thread queues one event per retired
+tracked submission on a live connection, after the corresponding operation
+completes. A replacement or PrimeEnd can queue the event before its reply.
+
+| Reason | Completion |
+| --- | --- |
+| 1 | Another direct buffer reached scanout |
+| 2 | A composed frame replaced the buffer, including after PrimeEnd or overlap |
+| 3 | The output was successfully paused for a VT switch |
+
+No release follows a failed KMS transition. On connection loss abandon
+outstanding buffers. These events do not synchronize producer GPU work.
+
+The Rust and C `present_auto` helpers take a prepared software image of
+the same dimensions as the DMA-BUF. They attempt tracked scanout on each
+call. If unsupported or ineligible (1 or 4), they submit the image with
+ordinary Present. A successful composed submission does not borrow the
+new DMA-BUF. It still requires draining events for older submissions.
+Keep a current software snapshot available for unexpected overlap. The
+server cannot reconstruct the latest direct frame from the fallback image.
+The next call can resume direct scanout once eligibility returns.
+
+### Explicit acquire fence (core 34)
+
+Negotiate 131072, 262144 and 524288 on a direct Linux x86-64 Unix socket.
+PrimeAcquire uses the 32-byte PrimeTracked body and the same release event.
+Attach one SCM_RIGHTS message with exactly two descriptors on the first
+byte, DMA-BUF first and sync_file second. The caller owns both descriptors.
+Only operations 34 and 35 accept a second descriptor. Truncated ancillary data
+terminates the connection.
+
+The trusted producer may still be writing on submission. Its fence must
+cover every write to this frame. The server cannot verify that association.
+The session thread waits before queueing display work. It verifies success
+with SYNC_IOC_FILE_INFO. The display thread checks eligibility again.
+Missing or invalid descriptors and failed fences return 2. A two-second
+timeout returns 3. Neither rejection submits a flip or creates a release
+event. Producer writes may still be pending after rejection. Do not retry
+with an unfenced upload. On success wait for PrimeRelease before reuse.
+Release remains a protocol event, with no exported release fd.
+
+### DRM release fence (core 35)
+
+Negotiate 131072, 262144 and 1048576. The server probes binary syncobj
+support, the active primary plane's FB_ID and the CRTC OUT_FENCE_PTR.
+PrimeSyncobj uses the PrimeTracked body and two SCM_RIGHTS descriptors on
+the first byte, the completed DMA-BUF followed by an opaque fd for a new,
+empty binary DRM syncobj. Both descriptors are borrowed. A sync_file is
+not a syncobj. Missing, invalid or already populated release objects return
+error 2. Use a distinct object per submission. Do not signal, reset or
+share it across submissions. Producer completion is required before sending.
+Core 35 does not carry an acquire fence.
+
+Success confirms presentation. The release object remains empty while
+the buffer is active. The atomic commit **replacing** this buffer produces
+the output fence for the old buffer. X12 imports it into the old syncobj
+before awaiting the page flip event. Wait using WAIT_FOR_SUBMIT and a
+bounded timeout. A successful VT restore signals the syncobj directly
+after synchronous modesetting. The usual PrimeRelease event still follows
+retirement on a live connection.
+
+Do not infer release from submission success, disconnect or an expired
+wait. Abandon storage if completion is uncertain. The [wire test](../tests/prime-wire.py)
+uses CPU waits and exports sync_file descriptors on VirtIO. Waiting from
+a physical GPU queue remains untested.
 
 ## System-heap DMA-BUF snapshot
 

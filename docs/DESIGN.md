@@ -1,66 +1,65 @@
-# X12 design notes for experiment 02
+# X12 architecture
 
-Draft based on the supplied X12 wishlist. This records project proposals. The
-wishlist is a discussion and several headings appear absent from the paste.
-The [binary draft](../protocol/draft-0.1.md) documents the Rust subset.
-The earlier Windows experiment is excluded from the source preview.
+X12 is an experimental display protocol and reference implementation.
+The server runs on the display side. Applications are clients, whether
+local or remote. The reference platform is Linux x86-64. Neither X11 nor
+Wayland is required. Start with the [headless demo](QUICKSTART.md).
 
-## First acceptance test
+## Connection and ownership
 
-Run the same drawing client locally and over the QEMU SSH tunnel. After setup
-it sends create-window, create-image, draw, present and sync in one batch.
-It waits once, at sync. Verify the same pixels on each host display backend
-as backends become available. In the current setup only the client moves.
-Sync confirms request processing. A separate presentation event reports display.
+The [wire draft](../protocol/draft-0.2.md) defines the binary frames,
+limits and feature bits. Setup assigns a session namespace. Clients pick
+resource IDs within it. Replies and errors echo the request sequence.
+Events carry the last reply or error sequence emitted to that connection.
+Sync confirms request processing. Display completion has separate feedback.
 
-## Proposed protocol
+Unix sockets and SSH byte relays use the same request model. Negotiate
+descriptor-based features only on direct Unix connections. SSH protects
+the transport. Admission and resource ownership are separate server checks.
+Disconnect destroys session resources. Reconnection starts a new session.
 
-* Setup assigns a 32-bit client namespace and advertises limits, outputs,
-  extension IDs and versions. A client chooses its own 32-bit resource numbers.
-  Knowing an ID never grants access.
-* Use a bounded binary frame with total length in bytes, message kind,
-  major and minor opcode, 64-bit sequence and monotonic server time in
-  nanoseconds. Requests can specify current time with zero. Use network byte
-  order and length-prefixed UTF-8 strings. Core uses major zero.
-* Replies and errors echo request sequence and opcodes. Events carry the
-  recipient's last processed sequence, destination window (zero if absent)
-  and subject resource. Support variable payloads and typed subscriptions.
-* Reject oversized frames before allocation. Limit per-client memory, queued
-  output and outstanding work. Test partial reads, concatenated frames, stale
-  IDs, malformed lengths and a stalled reader alongside a responsive client.
-* Keep transport separate. Require an authenticated session before granting
-  display access. SSH protects the tunnel but does not identify each app.
-  Keep the prototype off public interfaces.
+## From pixels to display
 
-## Window and rendering model
+1. Create a window for interaction and an image for drawing. The current
+   profile allows one mutable image per session.
+2. Fill or upload pixels. Streamed uploads skip row padding. Local clients
+   can negotiate shared memory. See the [pixel layout rules](../protocol/buffer-layout.md).
+3. Present a snapshot. Reusing the image leaves the displayed snapshot
+   intact. The [SDL2 driver](SDL2.md) uses this property to share a staging
+   image between multiple windows.
+4. The server composes visible snapshots. Window geometry uses logical
+   coordinates, damage uses source buffer pixels and scanout uses physical
+   pixels. One output supports fractional scaling and 1x/2x backing images.
 
-A window is an address for interaction. An image owns pixels. Present associates
-a complete image with a window. A client can prepare a replacement while the
-old image stays visible. Signal release before letting the client reuse storage.
-Resizing an image emits a resource event. Destroying a window drops its reference
-without destroying an image still in use.
+| Path | Storage lifetime |
+| --- | --- |
+| Software upload | The server copies pixels into the mutable image. |
+| System-heap DMA-BUF | A synchronous CPU snapshot reads one linear plane. |
+| Asynchronous snapshot presentation | Buffer release and presentation outcome are separate [notifications](../protocol/presentation.md). |
+| VirtIO direct scanout | The display retains the buffer until replacement or retirement. The producer must wait for release. |
 
-Keep software images and explicit drawing available over the network. Try
-rectangle fill and image upload in a rendering extension. Keep font selection
-and shaping out of core. Local shared buffers and GPU imports are optional
-fast paths. Preserve ordering for dependent operations and allow independent
-images to render concurrently.
+## Experimental KMS path
 
-## Input and desktop policy
+The [VirtIO profile](../protocol/draft-0.2.md#virtio-direct-scanout) requires
+explicit opt-in, one fullscreen window at 1:1, no configured input devices
+and a presented software fallback. Direct frames bypass software readback.
+When another window appears the server can show the last software snapshot.
+The application supplies that snapshot and can try direct scanout again.
 
-Separate placement and decoration policy into a replaceable manager with
-explicit privileges. Keep focus enforcement in the server. No client can
-freeze the server. Temporary pointer capture must yield to trusted locking,
-disconnect and cancellation. Test a lock request while a menu holds capture.
+Core 33 tracks retirement by cookie. Core 34 waits for a producer sync_file
+before queuing the flip. Core 35 publishes a release fence through a fresh
+binary DRM syncobj. The latter two operations are separate. The
+[VM tests](../tests/prime-wire.py) use CPU-drawn frames and kernel waits.
+Physical GPU queue ordering and hardware performance remain unverified.
 
-Model devices, seats and keyboard state in core. Use wide keycodes, variable
-button and modifier sets, signed 32-bit coordinates and explicit input
-transforms. Model physical outputs as hotpluggable resources in a shared
-desktop. Unplugging a monitor must not destroy application images.
+## Input and policy
 
-## Decisions to defer
+The server enforces focus and routes input. Physical key transitions and
+UTF-8 composition are separate. The focused connection may read or replace
+up to 16 KiB of clipboard text. Disconnecting the last writer clears it.
+Window management policy can run in a separate [manager](../protocol/wm.md).
+The bundled desktop and editor are examples.
 
-Measure startup and drawing latency before adding name caches. Evaluate cursor
-scaling, accessibility routing and clipboard conventions with working clients.
-Do not infer what the unattributed deletion suggestions in the paste refer to.
-
+See [performance measurements](PERFORMANCE.md) for the software baseline,
+the [historical audit](ARCHITECTURE_AUDIT.md) for early design issues and
+the [roadmap](ROADMAP.md) for remaining work.

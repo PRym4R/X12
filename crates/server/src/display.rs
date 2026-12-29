@@ -72,6 +72,8 @@ pub struct Display {
     pub(crate) kms_feedback: bool,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) prime: Option<std::sync::mpsc::SyncSender<super::prime::Request>>,
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) prime_syncobj: bool,
     pub(crate) waiting: Vec<Flip>,
     pub(crate) damage: Option<damage::Damage>,
     pub(crate) size: Size,

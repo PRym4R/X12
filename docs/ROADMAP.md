@@ -2,6 +2,11 @@
 
 ## Development sequence
 
+**Current work: stage 4a, GPU buffer transport.** The next protocol task is
+to accept producer and release fences in the same submission. Physical GPU
+validation remains open. See the [design overview](DESIGN.md) for the
+current data paths and [quick start](QUICKSTART.md) for a first build.
+
 Stages describe dependencies, independently of release and wire versions.
 Unchecked items are proposed work. The existing Draft 0.2 profile stays
 compatible, including its 1:1 pixel mapping and synchronous upload replies.
@@ -24,7 +29,9 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 - [x] Deliver early release after snapshot and terminal KMS flip or drop
   feedback. [VM checks](../tests/kms.py) cover identical frames, VT loss,
   two pending submissions, rejection, replacement and recovery.
-- [ ] Test late release after direct scanout. A dropped frame still needs a release.
+- [x] Test late release after direct scanout on replacement, overlap and VT pause
+  in the [VirtIO test](../tests/prime-wire.py).
+- [ ] Extend asynchronous drop tests to direct scanout. A dropped frame still needs a release.
   For each accepted submission on a live connection require exactly one
   of each notification, in either order. Reject busy buffer reuse and
   duplicate serials. A rejected request transfers no ownership.
@@ -59,7 +66,7 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
   Measure p50/p95/p99 separately for submission, release and completion.
   See the [KMS and SSH test](PERFORMANCE.md#mixed-kms-and-ssh).
 
-### 3. Existing applications and input (current)
+### 3. Existing applications and input
 
 - [x] Implement 1x/2x surface scaling in the Rust and C clients before SDL.
   [Exercise](../tests/client.c) resize, logical clicks, density changes
@@ -84,6 +91,12 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 
 ### 4a. GPU buffer transport
 
+**Validation scope.** The scanout and synchronization checks below ran in
+QEMU with VirtIO GPU and VGEM. The CPU drew the test frames. A Linux
+sync_file controlled by the test simulated producer completion. Physical
+GPU rendering, driver interoperability, latency and end-to-end zero-copy
+remain unverified. A checked item covers only its stated test.
+
 - [x] [Snapshot a system-heap DMA-BUF](../protocol/draft-0.2.md#system-heap-dma-buf-snapshot)
   via a Unix socket. Check one linear plane, format, modifier, offset,
   stride and software fallback in [the DMA test](../tests/dma.py).
@@ -93,13 +106,22 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 - [x] [Drive fullscreen VirtIO scanout from a separate C client](../tests/prime-wire.py)
   over the Unix socket. Verify replacement, explicit return to composition
   and disconnect. This requires an opt-in server and client.
-- [ ] Automatically select scanout or composition and notify clients of
-  release when eligibility changes. Handle cursor planes and overlapping windows.
+- [x] [Track direct buffer retirement](../protocol/draft-0.2.md#tracked-scanout-core-33)
+  on replacement, composition, overlap and VT release. Select a prepared
+  fallback image or direct output per submission in Rust and C.
+- [ ] Handle hardware cursor planes and preserve the latest direct frame
+  across overlap without requiring a client-maintained fallback snapshot.
 - [ ] Import GPU-exported DMA-BUFs into a rendering device without a CPU
   copy. Negotiate supported formats and modifiers and retain the buffer
   until the device finishes reading it.
-- [ ] Implement explicit acquire and release synchronization. A delayed
-  fence must not block unrelated clients or permit premature reuse.
+- [x] [Wait for a sync_file acquire fence](../protocol/draft-0.2.md#explicit-acquire-fence-core-34)
+  before VirtIO scanout. Check delayed completion, timeout, release events
+  and independent client progress with VGEM.
+- [x] [Publish a KMS release fence](../protocol/draft-0.2.md#drm-release-fence-core-35)
+  through a client-supplied binary DRM syncobj. Verify kernel waits, sync_file
+  export, replacement, composition, VT pause and disconnect in the VM.
+- [ ] Combine acquire and release fences in one submission. Validate a GPU
+  workload waiting on the release and reusing storage on physical hardware.
 - [ ] Validate EGL and Vulkan WSI separately with real clients.
 
 ### 4b. Outputs and presentation
@@ -285,7 +307,8 @@ uses `wm none` to disable both built-in and external window management.
   input-to-presentation latency at 60, 144, 240 and 300 Hz on capable hardware.
 - [ ] Expose output refresh ranges and test variable refresh rate (VRR)
   with fixed-refresh fallback and mixed-refresh monitors.
-- [ ] Implement fractional scaling using the stage 2 coordinate model.
+- [x] Support fractional output scale changes on one output with integer backing density.
+- [ ] Extend fractional scaling to multiple outputs using the stage 2 coordinate model.
   Test adjacent outputs at 100%, 125% and 150%.
 - [ ] Define color primaries, transfer functions and luminance units per
   surface. Specify an SDR default for legacy RGB clients. Add reference

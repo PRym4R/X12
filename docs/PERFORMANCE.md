@@ -1,5 +1,13 @@
 # Draft 0.2 performance and bounded request batching
 
+## Scope of the results
+
+The archived measurements below cover software rendering, transport and
+batching. The [VirtIO tests](../tests/prime-wire.py) check ordering and
+buffer lifetime. They do not measure GPU throughput, physical refresh rate
+or input latency. No hardware speedup can be derived from those checks.
+See the [remaining measurement work](ROADMAP.md#display-quality-and-latency).
+
 Build the guest with `cargo build --release --locked --offline -p x12-server`.
 Use the same SSH setup as the shared-display test in the README.
 From the host, run `node tests/bench.mjs /absolute/guest/project user@guest`.

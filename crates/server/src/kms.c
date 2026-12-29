@@ -11,6 +11,7 @@
 #include <xf86drmMode.h>
 #include <drm_fourcc.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 struct buffer {
     uint32_t handle, fb;
@@ -23,8 +24,45 @@ struct output {
     drmModeCrtc *saved;
     uint32_t connector;
     uint32_t width, height, direct, queued;
+    uint32_t primary, fb_prop, fence_prop, release;
     struct buffer buffers[2];
 };
+
+static uint32_t property(int fd, uint32_t id, uint32_t type, const char *name) {
+    drmModeObjectProperties *props = drmModeObjectGetProperties(fd, id, type);
+    uint32_t result = 0;
+    if (!props) return 0;
+    for (uint32_t i = 0; i < props->count_props && !result; ++i) {
+        drmModePropertyRes *p = drmModeGetProperty(fd, props->props[i]);
+        if (!p) continue;
+        if (!strcmp(p->name, name)) result = p->prop_id;
+        drmModeFreeProperty(p);
+    }
+    drmModeFreeObjectProperties(props);
+    return result;
+}
+
+/* Probe only on opt-in KMS sessions. Locate the plane currently driving
+   the software framebuffer rather than assuming a fixed plane index. */
+int x12_kms_release_capable(struct output *o) {
+    uint64_t supported = 0;
+    if (drmGetCap(o->fd, DRM_CAP_SYNCOBJ, &supported) || !supported ||
+        drmSetClientCap(o->fd, DRM_CLIENT_CAP_ATOMIC, 1)) return 0;
+    o->fence_prop = property(o->fd, o->saved->crtc_id, DRM_MODE_OBJECT_CRTC, "OUT_FENCE_PTR");
+    if (!o->fence_prop) return 0;
+    drmModePlaneRes *planes = drmModeGetPlaneResources(o->fd);
+    if (!planes) return 0;
+    for (uint32_t i = 0; i < planes->count_planes; ++i) {
+        drmModePlane *p = drmModeGetPlane(o->fd, planes->planes[i]);
+        if (!p) continue;
+        if (p->crtc_id == o->saved->crtc_id && p->fb_id == o->buffers[o->front].fb)
+            o->primary = p->plane_id;
+        drmModeFreePlane(p);
+    }
+    drmModeFreePlaneResources(planes);
+    if (o->primary) o->fb_prop = property(o->fd, o->primary, DRM_MODE_OBJECT_PLANE, "FB_ID");
+    return o->fb_prop != 0;
+}
 
 int x12_kms_stop(struct output *o) {
     int error = 0;
@@ -32,6 +70,11 @@ int x12_kms_stop(struct output *o) {
     if (o->active && drmModeSetCrtc(o->fd, c->crtc_id, c->buffer_id, c->x, c->y,
                                    &o->connector, 1, &c->mode))
         error = errno ? errno : EIO;
+    if (o->release) {
+        /* VT restoration is synchronous. Never signal on a failed restore. */
+        if (!error && drmSyncobjSignal(o->fd, &o->release, 1)) error = EIO;
+        drmSyncobjDestroy(o->fd, o->release);
+    }
     if (o->queued) drmModeRmFB(o->fd, o->queued);
     if (o->direct) drmModeRmFB(o->fd, o->direct);
     for (int i = 0; i < 2; i++) {
@@ -146,9 +189,34 @@ static int64_t now_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* The replacement commit's OUT_FENCE retires the previous scanout.
+   Publish it immediately, before waiting for the page flip event. */
+static int replace_fenced(struct output *o, uint32_t fb) {
+    drmModeAtomicReq *req = drmModeAtomicAlloc();
+    if (!req) return ENOMEM;
+    int fence = -1, error = 0;
+    if (drmModeAtomicAddProperty(req, o->primary, o->fb_prop, fb) < 0 ||
+        drmModeAtomicAddProperty(req, o->saved->crtc_id, o->fence_prop,
+                                 (uintptr_t)&fence) < 0 ||
+        drmModeAtomicCommit(o->fd, req, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, o)) {
+        error = errno ? errno : EIO;
+    } else {
+        o->pending = 1;
+        if (fence < 0 || drmSyncobjImportSyncFile(o->fd, o->release, fence)) error = EIO;
+        drmSyncobjDestroy(o->fd, o->release);
+        o->release = 0;
+    }
+    if (fence >= 0) close(fence);
+    drmModeAtomicFree(req);
+    return error;
+}
+
 static int switch_fb(struct output *o, uint32_t fb) {
     if (o->pending) return EBUSY;
-    if (drmModePageFlip(o->fd, o->saved->crtc_id, fb,
+    if (o->release) {
+        int error = replace_fenced(o, fb);
+        if (error) return error;
+    } else if (drmModePageFlip(o->fd, o->saved->crtc_id, fb,
                         DRM_MODE_PAGE_FLIP_EVENT, o))
         return errno ? errno : EIO;
     o->pending = 1;
@@ -206,4 +274,21 @@ int x12_kms_prime_flip(struct output *o, int dma, uint32_t pitch) {
         o->queued = 0;
     }
     return error;
+}
+
+int x12_kms_prime_release(struct output *o, int dma, uint32_t pitch, int sync_fd) {
+    if (!o->fb_prop) return ENOTSUP;
+    uint32_t handle;
+    if (drmSyncobjFDToHandle(o->fd, sync_fd, &handle)) return EBADF;
+    /* Only a fresh, empty binary syncobj is a valid destination. */
+    int previous = -1;
+    if (!drmSyncobjExportSyncFile(o->fd, handle, &previous) || errno != EINVAL) {
+        if (previous >= 0) close(previous);
+        drmSyncobjDestroy(o->fd, handle);
+        return EBADF;
+    }
+    int rc = x12_kms_prime_flip(o, dma, pitch);
+    if (rc) drmSyncobjDestroy(o->fd, handle);
+    else o->release = handle;
+    return rc;
 }

@@ -1,4 +1,9 @@
-# X12 architecture audit | Draft 0.1
+# Historical architecture audit | Draft 0.1
+
+This audit records the starting point before the Draft 0.2 changes.
+Findings, priorities and test results below refer to that snapshot.
+For current behavior see the [design overview](DESIGN.md), the
+[wire contract](../protocol/draft-0.2.md) and the [roadmap](ROADMAP.md).
 
 ## Decision
 
@@ -92,7 +97,7 @@ a project decision. Rows group related lines rather than counting votes.
 | 33-35 | Avoid implicit drawing | Partial | Explicit Fill, Bitmap and Present work. Focus strips, grip, shelf and control visuals remain server policy. |
 | 36-38 | Major and minor opcodes | Partial | Core major zero and explicit minor field. Nonzero request majors are rejected. Major 1 events exist without discovery. |
 | 39-41 | Client-assigned resource numbers | Implemented | Setup assigns a u32 namespace. Clients choose nonzero u32 IDs within each type. The eight-session limit is separate from encoding capacity. |
-| 42, 47 | Sequence tracking | Implemented | Increasing u64 request sequences. Events carry the last reply or error emitted to that connection. This differs from last processed request in DESIGN.md. |
+| 42, 47 | Sequence tracking | Implemented | Increasing u64 request sequences. Events carry the last reply or error emitted to that connection. The original design proposal referred to the last processed request. |
 | 43 | Coordinate range | Partial | Unsigned u32 fields remove the short integer representation. Negative origins, off-screen placement and coordinates outside the small virtual display are unavailable. |
 | 44 | Time | Partial | Reply, error and event headers carry monotonic nanoseconds. Requests require zero. Events are stamped when written, not at device acquisition. |
 | 45 | Scalable cursor | Partial | The backend draws a scaled arrow. No client cursor resource, hotspot or accessible alternative. |
