@@ -122,7 +122,7 @@ impl Renderer {
         for (generation, key, frame) in jobs {
             let mut request: Vec<_> = key.into_iter().flat_map(u32::to_le_bytes).collect();
             if let Some(src) = &frame {
-                request.extend(src.iter().flat_map(|p| p.to_le_bytes()));
+                request.extend(src.cpu().iter().flat_map(|p| p.to_le_bytes()));
             }
             self.link.write_all(&request)?;
             let count = if frame.is_some() {

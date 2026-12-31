@@ -20,7 +20,9 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 1. **Done.** Verify [GBM import, composition and reuse](DISPLAY.md#physical-egl-validation) on Intel HD Graphics 405.
 2. **In progress.** Explicit DMA-BUF reimport and [native fence handoff](DISPLAY.md#native-gpu-fence-handoff)
    passed. Validate physical KMS retirement before GPU reuse.
-3. Remove CPU copies from the GPU presentation path and verify fallback.
+3. **In progress.** A GLES client renders directly into a shared DMA-BUF.
+   Cached sources stay on the GPU until CPU access. Remove composed
+   output readback on supported displays and verify fallback.
 4. Test hardware cursors and transitions between direct scanout and composition.
 5. Support live resolution changes.
 6. Handle monitor connection and removal.
@@ -172,6 +174,11 @@ remain unverified. A checked item covers only its stated test.
   and verify real EGL import, window composition and reuse.
 - [x] Run the probe on a render node with explicit DMA-BUF modifiers and
   verify all pixels after reimport.
+- [x] [Render two frames directly into a linear DMA-BUF](DISPLAY.md#physical-egl-validation)
+  in a separate GLES client. Compare the composed output with expected
+  pixels and check reuse and disconnect on Intel HD Graphics 405.
+- [x] Defer CPU snapshots of cached imported windows. Verify reuse,
+  private reads, partial edits, scratch storage and software fallback.
 - [ ] Import GPU-exported DMA-BUFs into a rendering device without a CPU
   copy. Negotiate supported formats and modifiers and retain the buffer
   until the device finishes reading it.

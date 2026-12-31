@@ -285,6 +285,10 @@ pub fn render(
             full = true;
         }
         #[cfg(feature = "egl")]
+        if repaint {
+            super::display::compositor::serve_reads(&shared, &mut compositor);
+        }
+        #[cfg(feature = "egl")]
         if repaint && console.as_ref().is_some_and(|c| !c.active) {
             if let Some(job) = shared.lock().unwrap().egl_pending.take() {
                 job.reject(3);
@@ -339,6 +343,12 @@ pub fn render(
                         None
                     }
                 });
+                #[cfg(feature = "egl")]
+                if !use_gpu {
+                    if let Some(renderer) = &mut compositor {
+                        renderer.clear_cache()?;
+                    }
+                }
                 // Reset damage and capture completions with the same scene.
                 let patches = if use_gpu { None } else { display.patches(full) };
                 if use_gpu || patches.is_some() {
@@ -346,14 +356,9 @@ pub fn render(
                 }
                 drop(display);
                 #[cfg(feature = "egl")]
-                if !use_gpu {
-                    if let Some(renderer) = &mut compositor {
-                        renderer.clear_cache();
-                    }
-                }
-                #[cfg(feature = "egl")]
                 let patches = gpu
                     .map(|s| s.draw_patches(&mut compositor, pending, &shared))
+                    .transpose()?
                     .or(patches);
                 if let Some(patches) = patches {
                     composed = true;

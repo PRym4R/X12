@@ -218,6 +218,18 @@ void x12_comp_patch(struct compositor *c, GLuint buffer, size_t first,
     c->uploaded_bytes += count * sizeof *pixels;
 }
 
+/* Called on the context owner before CPU access or cache retirement. */
+int x12_comp_snapshot(GLuint buffer, uint32_t *out, size_t count) {
+    const GLenum target = GL_SHADER_STORAGE_BUFFER;
+    size_t bytes = count * sizeof *out;
+    glBindBuffer(target, buffer);
+    if (glGetError() != GL_NO_ERROR) return 0;
+    void *pixels = glMapBufferRange(target, 0, bytes, GL_MAP_READ_BIT);
+    if (!pixels) return 0;
+    memcpy(out, pixels, bytes);
+    return glUnmapBuffer(target) && glGetError() == GL_NO_ERROR;
+}
+
 /* Rectangles are clipped, disjoint and packed consecutively for one readback. */
 int x12_comp_draw(struct compositor *c, const uint32_t (*rects)[4], size_t rect_count,
                   size_t pixels, uint32_t *out, const struct layer *layers, size_t count) {
@@ -274,13 +286,13 @@ int x12_comp_draw(struct compositor *c, const uint32_t (*rects)[4], size_t rect_
             base += w * h;
         }
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_BUFFER_UPDATE_BARRIER_BIT);
-        if (l->texture) {
-            // Preserve even offscreen pixels for later exposure and private reads.
-            if (glGetError() != GL_NO_ERROR) return 0;
-            void *pixels = glMapBufferRange(target, 0, len, GL_MAP_READ_BIT);
-            if (!pixels) return 0;
-            memcpy(l->snapshot, pixels, len);
-            if (!glUnmapBuffer(target)) return 0;
+        if (l->texture && l->snapshot) {
+            // Scratch storage is reused, so uncached imports still need a copy.
+            if (!x12_comp_snapshot(c->buffers[1], l->snapshot, len / sizeof *out)) return 0;
+        } else if (l->texture) {
+            // Release the client buffer only after all texture reads finish.
+            // The output map alone need not wait for offscreen source writes.
+            glFinish();
         }
     }
     glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);

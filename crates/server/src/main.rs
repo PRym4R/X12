@@ -548,6 +548,10 @@ fn serve_transport(
         if f.kind != 0 || f.time != 0 || f.seq <= last {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+        if f.major == 0 && negotiated.is_some_and(|bits| bits & x12_wire::CAP_EGL_PRESENT != 0) {
+            display::compositor::ensure_cpu(&session, port.as_ref(), f.minor, &f.data)?;
+        }
         let mut feedback = None;
         let mut abort_session = false;
         let mut byte_reply = None;

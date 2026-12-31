@@ -476,13 +476,14 @@ It composites only the affected regions and reads them back together
 for the normal output and cursor path. Moving a window exposes both its
 old and new positions. More than 64 rectangles or a pending Core 41
 import use one bounding rectangle. Imported textures still need a full
-source copy for later private readback. A forced refresh covers the
+GPU snapshot for later exposure and private readback. A forced refresh covers the
 whole screen. Client DMA-BUF import is off by default.
 
 The renderer caches packed window pixels in shader storage buffers, up
 to 64 windows and 64 MiB per display. This budget excludes the output
-and shared scratch buffers. A window outside the budget uses scratch
-storage. Moving or restacking a window reuses its cached pixels. Closed
+and shared scratch buffers. Replacing a GPU-only frame may temporarily
+require one additional window buffer to preserve the accepted frame
+if the draw fails. A window outside the budget uses scratch storage. Moving or restacking a window reuses its cached pixels. Closed
 windows lose their entries on the next draw. Switching to CPU composition
 clears the cache.
 
@@ -536,9 +537,17 @@ The initial draw samples the DMA-BUF through a 2D texture. It skips CPU
 mapping and upload of the client buffer. The shader also writes the full
 source into a server-owned buffer. When it fits in the cache, subsequent
 draws reuse this buffer after the client texture is released. The server
-still reads the snapshot back for private reads and fallback, and reads
-the composed scene for output.
-This synchronous path has no end-to-end zero-copy or speed guarantee.
+waits for the import shader to finish before replying. A cached window
+can be replaced or closed without reading its source pixels into RAM.
+
+The display thread reads the cached source once when the owner requests
+private readback, when a partial edit needs its baseline, or before CPU
+fallback clears the cache. A private read can fetch all pending windows
+of the requesting session. Other sessions keep their GPU snapshots.
+A window in shared scratch storage still needs an immediate CPU copy.
+Until opacity is known, a GPU-only window cannot hide lower layers from
+the compositor. Output patches still cross back to CPU memory. This
+synchronous path has no end-to-end zero-copy or speed guarantee.
 
 Build and run the [GBM client](../tests/egl-client.c) against a running
 server, replacing the sample socket and render node paths as necessary.
@@ -546,14 +555,14 @@ server, replacing the sample socket and render node paths as necessary.
 ```sh
 cargo build --locked --offline -p x12-client
 cc -Wall -Wextra -Werror -Iinclude tests/egl-client.c target/debug/libx12.a \
-    $(pkg-config --cflags --libs gbm) -lpthread -ldl -lm -o target/egl-client
+    $(pkg-config --cflags --libs gbm egl glesv2) -lpthread -ldl -lm -o target/egl-client
 target/egl-client /path/to/display.sock /dev/dri/renderD128
 ```
 
-The client fills a linear GBM allocation on the CPU and checks private
-readback after closing the descriptor and destroying the allocation.
-For CI, the Rust test binary
-alone accepts a sealed memfd and builds a GL texture from it. This tests
+The client fills a linear GBM allocation on the CPU by default. Set
+`X12_EGL_GPU_SOURCE=1` to draw into that allocation with GLES 3 instead.
+Both paths check private readback after closing the descriptor and
+destroying the allocation. For CI, the Rust test binary alone accepts a sealed memfd and builds a GL texture from it. This tests
 the protocol and compositor independently of DMA-BUF driver support.
 
 ```sh
@@ -570,16 +579,32 @@ accessible render node. The test creates its own Unix socket and writes
 
 ```sh
 X12_EGL_TEST_NODE=/dev/dri/renderD128 X12_EGL_TEST_CLIENT="$PWD/target/egl-client" \
-    cargo test --locked --offline -p x12-server --features egl,kms egl_socket_output -- --nocapture
+    cargo test --release --locked --offline -p x12-server --features egl,kms egl_socket_output -- --nocapture
 ```
 
 Mesa Intel HD Graphics 405 (BSW), i915, PCI 8086:22b1 passed on renderD128.
-The physical path disables the memfd fixture. The C client maps a linear
-ARGB8888 DMA-BUF with synchronized CPU writes because the GBM transfer
-mapping failed on this driver. It submits two patterns in the same
-allocation, verifies all 63×17 output pixels each time, exposes the lower
-window through a transparent column, then checks private readback after
-destroying the allocation. The parent verifies restoration on disconnect.
+The hardware test disables the memfd fixture and runs two producers.
+The first maps a linear ARGB8888 DMA-BUF with synchronized CPU writes.
+The second binds the linear allocation as an EGLImage framebuffer and
+draws a triangle with a per-pixel fragment shader. It calls `glFinish`
+before submission as required by Core 41. The client never maps the GPU
+source pixels or uploads a CPU copy of either pattern. The server samples
+the imported texture. Driver-internal copies were not measured.
+
+Each producer submits two patterns in the same allocation, verifies all
+63×17 output pixels each time, exposes the lower window through a transparent
+column, then checks private readback after destroying the allocation.
+The parent checks the reported producer mode and restoration on disconnect.
+Both modes still need the initial ordinary Present required by Core 41.
+In the Intel test each producer replaced its first GPU snapshot without
+a source readback. The 1071 private pixel requests for its second frame
+triggered one source readback of 1071 pixels. These counts exclude the
+composed output, synchronization cost and driver-internal transfers.
+
+The llvmpipe socket test uses a smaller 8 KiB cache to exercise the
+immediate snapshot of a 16 KiB import. It also checks a one-pixel edit,
+replacement by ordinary Present, isolation between owners, and recovery
+of the cached image during a switch to 2× software composition.
 
 The separate [EGL probe](#egl-rendering-probe) passed on the same device
 with fourcc 0x34324241, modifier 0x100000000000002, stride 256 and offset

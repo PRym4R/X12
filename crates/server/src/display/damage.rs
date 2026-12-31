@@ -84,7 +84,12 @@ impl Damage {
         let width = im.w as usize;
         for (y, new) in im.pixels.chunks_exact(width).enumerate() {
             let mut span = 0..width;
-            if let Some(old) = w.frame.as_ref().filter(|_| !resized) {
+            if let Some(old) = w
+                .frame
+                .as_ref()
+                .filter(|_| !resized)
+                .and_then(|f| f.pixels.get())
+            {
                 let old = &old[y * width..(y + 1) * width];
                 let Some(changed) = changed_span(old, new) else {
                     continue;

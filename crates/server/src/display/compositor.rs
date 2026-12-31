@@ -1,5 +1,5 @@
 //! Optional display-thread composition. Client readback stays owner-filtered.
-use super::{Display, Size};
+use super::{Display, Size, WindowFrame};
 use std::{
     collections::BTreeMap,
     ffi::c_void,
@@ -25,6 +25,7 @@ struct Layer {
 }
 
 extern "C" {
+    fn x12_comp_snapshot(buffer: u32, out: *mut u32, len: usize) -> i32;
     fn x12_comp_can_import(ctx: *mut c_void) -> i32;
     fn x12_comp_import(ctx: *mut c_void, fd: i32, w: i32, h: i32, pitch: i32) -> u32;
     fn glGenBuffers(count: i32, names: *mut u32);
@@ -61,12 +62,12 @@ extern "C" {
 const MAX_SPANS: usize = 256;
 
 pub(super) struct Changes {
-    base: Weak<Vec<u32>>,
+    base: Weak<WindowFrame>,
     spans: crate::output::Bands,
 }
 
 impl Changes {
-    fn from_frame(frame: &Arc<Vec<u32>>) -> Self {
+    fn from_frame(frame: &Arc<WindowFrame>) -> Self {
         Self {
             base: Arc::downgrade(frame),
             spans: Vec::new(),
@@ -115,13 +116,13 @@ fn transparent_pixel(pixels: &[u32]) -> Option<usize> {
 }
 
 struct Cached {
-    // None certifies that the whole cached frame is opaque.
+    // Only a CPU-resident frame with no transparent pixel is known opaque.
     transparent: Option<usize>,
     buffer: u32,
     bytes: usize,
     // Weak keeps the allocation identity unique without pinning CPU pixels.
     // Arc::make_mut dissociates it on partial updates, even in place.
-    frame: Weak<Vec<u32>>,
+    frame: Weak<WindowFrame>,
 }
 
 impl Drop for Cached {
@@ -145,8 +146,42 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
-    pub(crate) fn clear_cache(&mut self) {
+    // Only the display thread maps SSBOs. Keep ownership of the snapshot
+    // independent of the caller's window ID and of future submissions.
+    fn download(&mut self, key: (u32, u32), frame: &Arc<WindowFrame>) -> io::Result<()> {
+        if frame.pixels.get().is_some() {
+            return Ok(());
+        }
+        let entry = self
+            .cache
+            .get_mut(&key)
+            .filter(|e| e.frame.as_ptr() == Arc::as_ptr(frame) && e.bytes == frame.len * 4)
+            .ok_or_else(|| io::Error::other("missing EGL window storage"))?;
+        let mut pixels = vec![0; frame.len];
+        if unsafe { x12_comp_snapshot(entry.buffer, pixels.as_mut_ptr(), pixels.len()) } == 0 {
+            return Err(io::Error::other("EGL window readback failed"));
+        }
+        entry.transparent = transparent_pixel(&pixels);
+        #[cfg(test)]
+        eprintln!("EGL deferred readback pixels={}", pixels.len());
+        frame
+            .pixels
+            .set(pixels)
+            .map_err(|_| io::Error::other("duplicate EGL readback"))
+    }
+
+    pub(crate) fn clear_cache(&mut self) -> io::Result<()> {
+        // Include in-flight scene snapshots, even after client disconnect.
+        let held: Vec<_> = self
+            .cache
+            .iter()
+            .filter_map(|(&key, entry)| Some((key, entry.frame.upgrade()?)))
+            .collect();
+        for (key, frame) in held {
+            self.download(key, &frame)?;
+        }
         self.cache.clear();
+        Ok(())
     }
 
     fn prepare(&mut self, windows: &[Snapshot], layers: &mut [Layer]) {
@@ -155,9 +190,9 @@ impl Renderer {
         let mut budget = self.cache_limit;
         self.cache.retain(|key, cached| {
             if cached.bytes <= budget
-                && windows.iter().any(|win| {
-                    win.key == *key && std::mem::size_of_val(win.frame.as_slice()) == cached.bytes
-                })
+                && windows
+                    .iter()
+                    .any(|win| win.key == *key && win.frame.len * 4 == cached.bytes)
             {
                 budget -= cached.bytes;
                 true
@@ -177,18 +212,19 @@ impl Renderer {
                         // A single known transparent pixel suffices. If it
                         // disappears, another may exist outside the edits.
                         if let Some(i) = entry.transparent {
-                            if win.frame[i] >> 24 == 0 {
-                                entry.transparent = transparent_pixel(&win.frame);
+                            if win.frame.cpu()[i] >> 24 == 0 {
+                                entry.transparent = transparent_pixel(win.frame.cpu());
                             }
                         } else {
                             entry.transparent = delta.spans.iter().find_map(|span| {
-                                transparent_pixel(&win.frame[span.clone()]).map(|i| span.start + i)
+                                transparent_pixel(&win.frame.cpu()[span.clone()])
+                                    .map(|i| span.start + i)
                             });
                         }
                         for span in &delta.spans {
                             // The baseline matches this allocation's last draw.
                             // A checked slice bounds both source and GPU offsets.
-                            let pixels = &win.frame[span.clone()];
+                            let pixels = &win.frame.cpu()[span.clone()];
                             unsafe {
                                 x12_comp_patch(
                                     self.ctx.as_ptr(),
@@ -201,15 +237,19 @@ impl Renderer {
                         }
                         layer.pixels = std::ptr::null();
                     } else if layer.texture == 0 {
-                        entry.transparent = transparent_pixel(&win.frame);
+                        entry.transparent = transparent_pixel(win.frame.cpu());
                     }
                     entry.frame = Arc::downgrade(&win.frame);
                 }
                 // Imports replace the cached pixels during this draw.
-                layer.opaque = u32::from(layer.texture == 0 && entry.transparent.is_none());
+                layer.opaque = u32::from(
+                    layer.texture == 0
+                        && win.frame.pixels.get().is_some()
+                        && entry.transparent.is_none(),
+                );
                 continue;
             }
-            let bytes = std::mem::size_of_val(win.frame.as_slice());
+            let bytes = win.frame.len * 4;
             if bytes > budget || self.cache.len() >= CACHE_ENTRIES {
                 continue;
             }
@@ -220,7 +260,7 @@ impl Renderer {
             }
             layer.buffer = buffer;
             budget -= bytes;
-            let transparent = transparent_pixel(&win.frame);
+            let transparent = transparent_pixel(win.frame.cpu());
             layer.opaque = u32::from(layer.texture == 0 && transparent.is_none());
             self.cache.insert(
                 win.key,
@@ -265,6 +305,14 @@ impl Renderer {
             }
         };
         let renderer = Self::open(device);
+        // Exercise the scratch path with a 64x64 texture in the fixture.
+        #[cfg(test)]
+        let renderer = renderer.map(|mut r| {
+            if fixture() {
+                r.cache_limit = 8192;
+            }
+            r
+        });
         if renderer.is_none() {
             eprintln!("EGL initialization failed, using CPU composition");
         }
@@ -305,6 +353,72 @@ impl Renderer {
             ctx,
             _device: device,
         })
+    }
+}
+
+pub(crate) struct Readback {
+    frames: Vec<((u32, u32), Arc<WindowFrame>)>,
+    reply: mpsc::Sender<bool>,
+}
+
+// The session serializes requests. Never wait for the display worker while
+// holding the display lock, and never map another client's buffers.
+pub(crate) fn ensure_cpu(
+    session: &crate::Session,
+    port: Option<&crate::InputPort>,
+    op: u16,
+    data: &[u8],
+) -> io::Result<()> {
+    let target = match op {
+        10 | x12_wire::READ_OUTPUT => None,
+        x12_wire::PRESENT_DAMAGE | x12_wire::PRESENT_DAMAGE_ASYNC if data.len() >= 4 => {
+            Some(u32::from_be_bytes(data[..4].try_into().unwrap()))
+        }
+        _ => return Ok(()),
+    };
+    let mut d = session.display.lock().unwrap();
+    let frames: Vec<_> = d
+        .stack
+        .iter()
+        .filter(|w| w.owner == session.id && target.is_none_or(|id| w.id == id))
+        .filter_map(|w| {
+            let frame = w.frame.as_ref()?;
+            frame
+                .pixels
+                .get()
+                .is_none()
+                .then(|| ((w.owner, w.id), frame.clone()))
+        })
+        .collect();
+    if frames.is_empty() {
+        return Ok(());
+    }
+    let wake = port
+        .and_then(|p| p.repaint.as_ref())
+        .ok_or(io::ErrorKind::BrokenPipe)?;
+    let (reply, rx) = mpsc::channel();
+    d.egl_reads.push(Readback { frames, reply });
+    if wake.try_send((u16::MAX, 0, 0)).is_err() {
+        d.egl_reads.pop();
+        return Err(io::ErrorKind::WouldBlock.into());
+    }
+    drop(d);
+    if rx.recv_timeout(Duration::from_secs(5)) != Ok(true) {
+        return Err(io::Error::other("EGL snapshot unavailable"));
+    }
+    Ok(())
+}
+
+pub(crate) fn serve_reads(shared: &crate::Shared, renderer: &mut Option<Renderer>) {
+    let reads = std::mem::take(&mut shared.lock().unwrap().egl_reads);
+    for read in reads {
+        let ok = read.frames.iter().all(|(key, frame)| {
+            frame.pixels.get().is_some()
+                || renderer
+                    .as_mut()
+                    .is_some_and(|r| r.download(*key, frame).is_ok())
+        });
+        let _ = read.reply.send(ok);
     }
 }
 
@@ -431,7 +545,7 @@ struct Snapshot {
     y: i32,
     w: u32,
     h: u32,
-    frame: Arc<Vec<u32>>,
+    frame: Arc<WindowFrame>,
 }
 
 pub(crate) struct Scene {
@@ -450,7 +564,7 @@ impl Display {
                 return None;
             }
             let Some(frame) = &win.frame else { continue };
-            if win.buffer != (win.w, win.h) || frame.len() != win.w as usize * win.h as usize {
+            if win.buffer != (win.w, win.h) || frame.len != win.w as usize * win.h as usize {
                 return None;
             }
             // The imported window replaces its entire source. Include its
@@ -516,13 +630,13 @@ impl Scene {
         renderer: &mut Option<Renderer>,
         pending: Option<Import>,
         shared: &crate::Shared,
-    ) -> Vec<(u32, u32, u32, Vec<u32>)> {
+    ) -> io::Result<Vec<(u32, u32, u32, Vec<u32>)>> {
         let (w, h) = (self.size.width, self.size.height);
         if self.rects.is_empty() {
             if let Some(job) = pending {
                 job.reject(4);
             }
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let total: usize = self.rects.iter().map(|r| (r[2] * r[3]) as usize).sum();
         let mut out = vec![0; total];
@@ -534,7 +648,11 @@ impl Scene {
                 y: win.y,
                 w: win.w as i32,
                 h: win.h as i32,
-                pixels: win.frame.as_ptr(),
+                pixels: win
+                    .frame
+                    .pixels
+                    .get()
+                    .map_or(std::ptr::null(), |v| v.as_ptr()),
                 texture: 0,
                 snapshot: std::ptr::null_mut(),
                 buffer: 0,
@@ -555,12 +673,31 @@ impl Scene {
                         job.reject(1);
                         return None;
                     }
-                    let mut pixels = vec![0u32; self.windows[i].frame.len()];
                     layers[i].texture = texture;
-                    layers[i].snapshot = pixels.as_mut_ptr();
-                    Some((job, texture, pixels))
+                    Some((job, texture, i))
                 });
             r.prepare(&self.windows, &mut layers);
+            let mut immediate = None;
+            let mut replacement = 0;
+            if let Some((_, _, i)) = &imported {
+                let layer = &mut layers[*i];
+                let old = &self.windows[*i].frame;
+                if layer.buffer == 0 {
+                    let pixels = immediate.insert(vec![0u32; old.len]);
+                    layer.snapshot = pixels.as_mut_ptr();
+                    #[cfg(test)]
+                    eprintln!("EGL scratch readback pixels={}", old.len);
+                } else if old.pixels.get().is_none() {
+                    // Preserve the last accepted GPU-only frame until this
+                    // replacement succeeds. A failed draw must replay it.
+                    unsafe { glGenBuffers(1, &mut replacement) };
+                    if replacement != 0 {
+                        layer.buffer = replacement;
+                    } else {
+                        r.download(self.windows[*i].key, old)?;
+                    }
+                }
+            }
             // The snapshots pin each checked w*h array until the synchronous
             // draw returns. Only this thread owns the EGL context.
             let ok = unsafe {
@@ -574,7 +711,7 @@ impl Scene {
                     layers.len(),
                 )
             };
-            if let Some((job, texture, pixels)) = imported {
+            if let Some((job, texture, i)) = imported {
                 unsafe { glDeleteTextures(1, &texture) };
                 if ok != 0 {
                     let mut d = shared.lock().unwrap();
@@ -583,17 +720,30 @@ impl Scene {
                         .iter_mut()
                         .find(|v| v.owner == job.owner && v.id == job.window)
                     {
-                        let frame = Arc::new(pixels);
-                        // The shader replaced this buffer before the client
-                        // texture was released. Tie it to the new CPU snapshot.
+                        let frame = Arc::new(match immediate {
+                            Some(pixels) => WindowFrame::from(pixels),
+                            None => WindowFrame {
+                                len: self.windows[i].frame.len,
+                                pixels: Default::default(),
+                            },
+                        });
                         if let Some(entry) = r.cache.get_mut(&(job.owner, job.window)) {
+                            if replacement != 0 {
+                                std::mem::swap(&mut replacement, &mut entry.buffer);
+                            }
                             entry.frame = Arc::downgrade(&frame);
-                            entry.transparent = transparent_pixel(&frame);
+                            // Opacity is unknown until a CPU consumer asks.
+                            entry.transparent = None;
+                            #[cfg(test)]
+                            eprintln!("EGL retained import pixels={}", frame.len);
                         }
                         win.changes = Some(Changes::from_frame(&frame));
                         win.frame = Some(frame);
                         let _ = job.reply.send(Ok(Vec::new()));
                     }
+                }
+                if replacement != 0 {
+                    unsafe { glDeleteBuffers(1, &replacement) };
                 }
                 // On failure drop the sender without authorizing reuse.
             }
@@ -608,10 +758,10 @@ impl Scene {
                 );
                 // Reuse the readback buffer for a single rectangle.
                 if let &[[x, y, width, _]] = self.rects.as_slice() {
-                    return vec![(x, y, width, out)];
+                    return Ok(vec![(x, y, width, out)]);
                 }
                 let mut start = 0;
-                return self
+                return Ok(self
                     .rects
                     .iter()
                     .map(|&[x, y, width, height]| {
@@ -620,16 +770,17 @@ impl Scene {
                         start = end;
                         (x, y, width, pixels)
                     })
-                    .collect();
+                    .collect());
             }
             eprintln!("EGL draw failed, switching to CPU composition");
             shared.lock().unwrap().egl_import = false;
+            r.clear_cache()?;
             *renderer = None;
         }
         out.resize(w as usize * h as usize, 0);
         out.fill(0);
         for win in &self.windows {
-            for (i, &pixel) in win.frame.iter().enumerate() {
+            for (i, &pixel) in win.frame.cpu().iter().enumerate() {
                 let x = win.x + (i % win.w as usize) as i32;
                 let y = win.y + (i / win.w as usize) as i32;
                 if (x as u32) < w && (y as u32) < h {
@@ -638,13 +789,14 @@ impl Scene {
                 }
             }
         }
-        vec![(0, 0, w, out)]
+        Ok(vec![(0, 0, w, out)])
     }
 
     #[cfg(test)]
     fn full_pixels(&self, renderer: &mut Option<Renderer>) -> Vec<u32> {
         assert_eq!(self.rects, [[0, 0, self.size.width, self.size.height]]);
         self.draw_patches(renderer, None, &crate::Shared::default())
+            .unwrap()
             .pop()
             .unwrap()
             .3
@@ -657,7 +809,7 @@ mod tests {
 
     #[test]
     fn fragmented_updates_discard_the_baseline() {
-        let frame = Arc::new(vec![0; 2 * (MAX_SPANS + 1)]);
+        let frame = Arc::new(vec![0; 2 * (MAX_SPANS + 1)].into());
         let mut changes = Some(Changes::from_frame(&frame));
         for i in 0..MAX_SPANS {
             record(&mut changes, 2 * i..2 * i + 1);
@@ -763,7 +915,9 @@ mod tests {
         let mut check = |d: &mut Display, expected: &[[u32; 4]]| {
             let scene = d.egl_scene(false).unwrap();
             assert_eq!(scene.rects, expected);
-            let patches = scene.draw_patches(renderer, None, &crate::Shared::default());
+            let patches = scene
+                .draw_patches(renderer, None, &crate::Shared::default())
+                .unwrap();
             assert!(renderer.is_some());
             assert_eq!(patches.len(), expected.len());
             for ((x, y, w, data), &[px, py, pw, ph]) in patches.into_iter().zip(expected) {

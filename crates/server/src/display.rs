@@ -48,6 +48,34 @@ fn exhaustive_alpha() {
     }
 }
 
+// An imported frame can live in the renderer cache until a CPU consumer
+// needs it. The allocation identity also pins the baseline for row updates.
+#[derive(Clone)]
+struct WindowFrame {
+    len: usize,
+    pixels: std::sync::OnceLock<Vec<u32>>,
+}
+
+impl From<Vec<u32>> for WindowFrame {
+    fn from(pixels: Vec<u32>) -> Self {
+        Self {
+            len: pixels.len(),
+            pixels: pixels.into(),
+        }
+    }
+}
+
+impl WindowFrame {
+    fn cpu(&self) -> &[u32] {
+        let pixels = self
+            .pixels
+            .get()
+            .expect("CPU access requires a resident snapshot");
+        debug_assert_eq!(pixels.len(), self.len);
+        pixels
+    }
+}
+
 struct Window {
     chrome: controls::State,
     generation: u64,
@@ -62,7 +90,7 @@ struct Window {
     layout_origin: Option<(u32, u32)>,
     pending: Option<(u32, u32)>,
     layout_wait: Option<std::time::Instant>,
-    frame: Option<std::sync::Arc<Vec<u32>>>,
+    frame: Option<std::sync::Arc<WindowFrame>>,
     #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
     changes: Option<compositor::Changes>,
     buffer: (u32, u32),
@@ -78,6 +106,8 @@ pub struct Display {
     pub(crate) egl_import: bool,
     #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) egl_pending: Option<compositor::Import>,
+    #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) egl_reads: Vec<compositor::Readback>,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) prime: Option<std::sync::mpsc::SyncSender<super::prime::Request>>,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
@@ -492,7 +522,10 @@ impl Display {
                         if let Some(d) = &mut self.damage {
                             d.region(win, [x, y, right, bottom]);
                         }
-                        let pixels = std::sync::Arc::make_mut(win.frame.as_mut().unwrap());
+                        let pixels = std::sync::Arc::make_mut(win.frame.as_mut().unwrap())
+                            .pixels
+                            .get_mut()
+                            .ok_or(3u32)?;
                         for row in y..bottom {
                             let range = (row * im.w + x) as usize..(row * im.w + right) as usize;
                             #[cfg(all(
@@ -526,7 +559,7 @@ impl Display {
                             d.present(win, im, resize || old_buffer != logical);
                         }
                     }
-                    win.frame = Some(std::sync::Arc::new(im.pixels.clone()));
+                    win.frame = Some(std::sync::Arc::new(im.pixels.clone().into()));
                 }
                 self.supersede(owner, id);
             }
@@ -691,6 +724,7 @@ impl Display {
                     && self.output.is_none_or(|(_, n, d)| n == d)
             })
             .and_then(|win| win.frame.as_deref())
+            .map(WindowFrame::cpu)
             .filter(|pixels| pixels.iter().fold(0u32, |a, b| a | b) >> 24 == 0);
         if let Some(pixels) = base {
             out.copy_from_slice(pixels);
@@ -722,6 +756,7 @@ impl Display {
                 continue;
             }
             let Some(frame) = &win.frame else { continue };
+            let frame = frame.cpu();
             let (wx, wy) = (edge(win.x), edge(win.y));
             let (ex, ey) = (edge(win.x + win.w as i32), edge(win.y + win.h as i32));
             let left = (x as i32).max(wx);
