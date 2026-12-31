@@ -136,6 +136,103 @@ pub(super) fn dispatch(
     Ok(())
 }
 
+// Session-local descriptor cache. Display jobs own independent references,
+// so removing a name can never retire a frame or imply release.
+#[derive(Default)]
+pub(super) struct Retained(std::collections::BTreeMap<u32, Registration>);
+
+struct Registration {
+    file: File,
+    bytes: u64,
+    width: u32,
+    height: u32,
+    pitch: u32,
+}
+
+impl Retained {
+    pub(super) fn update(
+        &mut self,
+        session: &Session,
+        frame: &x12_wire::Frame,
+        file: Option<File>,
+    ) -> Result<Vec<u32>, u32> {
+        let data = &frame.data;
+        let word = |i: usize| u32::from_be_bytes(data[i..i + 4].try_into().unwrap());
+        if frame.minor == x12_wire::PRIME_FORGET {
+            if data.len() != 4 || word(0) == 0 {
+                return Err(2);
+            }
+            self.0.remove(&word(0)).ok_or(4u32)?;
+            return Ok(Vec::new());
+        }
+        if data.len() != 28 || word(0) == 0 || self.0.contains_key(&word(0)) {
+            return Err(2);
+        }
+        let file = file.ok_or(2u32)?;
+        let size = session.display.lock().unwrap().native();
+        let (width, height, pitch) = (word(4), word(8), word(16));
+        if (width, height) != (size.width, size.height) {
+            return Err(2);
+        }
+        if word(12) != x12_wire::XRGB8888 || word(20) != 0 || word(24) != 0 {
+            return Err(1);
+        }
+        check(&file, width, height, pitch)?;
+        let bytes = file.metadata().map_err(|_| 2u32)?.len();
+        let used: u64 = self.0.values().map(|b| b.bytes).sum();
+        if self.0.len() >= 4 || bytes > 64 * 1024 * 1024 - used {
+            return Err(3);
+        }
+        self.0.insert(
+            word(0),
+            Registration {
+                file,
+                bytes,
+                width,
+                height,
+                pitch,
+            },
+        );
+        Ok(Vec::new())
+    }
+
+    pub(super) fn resolve(&self, frame: &x12_wire::Frame) -> Result<(x12_wire::Frame, File), u32> {
+        if frame.data.len() != 12 {
+            return Err(2);
+        }
+        let mut words = frame
+            .data
+            .chunks_exact(4)
+            .map(|b| u32::from_be_bytes(b.try_into().unwrap()));
+        let [window, id, cookie] = std::array::from_fn(|_| words.next().unwrap());
+        if id == 0 || cookie == 0 {
+            return Err(2);
+        }
+        let b = self.0.get(&id).ok_or(4u32)?;
+        // Reuse Core 33 admission, including current mode and active storage
+        // checks. The outer request keeps its original reply opcode.
+        let data = [
+            window,
+            b.width,
+            b.height,
+            x12_wire::XRGB8888,
+            b.pitch,
+            0,
+            0,
+            cookie,
+        ]
+        .into_iter()
+        .flat_map(u32::to_be_bytes)
+        .collect();
+        let tracked = x12_wire::Frame {
+            minor: x12_wire::PRIME_TRACKED,
+            data,
+            ..*frame
+        };
+        Ok((tracked, b.file.try_clone().map_err(|_| 3u32)?))
+    }
+}
+
 fn check(file: &File, w: u32, h: u32, pitch: u32) -> Result<(), u32> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata().map_err(|_| 2u32)?;
@@ -391,6 +488,53 @@ mod tests {
         d.execute(7, 8, &[1, 1], Some(&image)).unwrap();
         assert!(d.prime_target(7, 1));
         (std::sync::Arc::new(std::sync::Mutex::new(d)), tx, rx)
+    }
+
+    #[test]
+    fn retained_job_outlives_the_registration() {
+        let (display, _tx, _rx) = scene();
+        let session = Session { id: 7, display };
+        let mut names = Retained::default();
+        names.0.insert(
+            5,
+            Registration {
+                file: x12_wire::shm::seal(&[1; 4]).unwrap(),
+                bytes: 4,
+                width: 1,
+                height: 1,
+                pitch: 4,
+            },
+        );
+        let present = Frame {
+            kind: 0,
+            major: 0,
+            minor: x12_wire::PRIME_PRESENT,
+            seq: 9,
+            time: 0,
+            data: [1u32, 5, 42]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect(),
+        };
+        assert_eq!(Retained::default().resolve(&present).unwrap_err(), 4);
+        let (tracked, file) = names.resolve(&present).unwrap();
+        assert_eq!(tracked.minor, x12_wire::PRIME_TRACKED);
+        assert_eq!(tracked.seq, 9);
+        assert_eq!(
+            tracked.data,
+            [1u32, 1, 1, 1, 4, 0, 0, 42]
+                .into_iter()
+                .flat_map(u32::to_be_bytes)
+                .collect::<Vec<_>>()
+        );
+        let forget = Frame {
+            minor: x12_wire::PRIME_FORGET,
+            data: 5u32.to_be_bytes().to_vec(),
+            ..present
+        };
+        names.update(&session, &forget, None).unwrap();
+        assert_eq!(names.resolve(&present).unwrap_err(), 4);
+        assert_eq!(file.metadata().unwrap().len(), 4);
     }
 
     fn request(

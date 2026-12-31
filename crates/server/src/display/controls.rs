@@ -1,6 +1,7 @@
 use super::{Display, Window};
 #[cfg(test)]
 use super::{HEIGHT, WIDTH};
+use std::sync::Arc;
 type Rect = (i32, i32, u32, u32);
 pub(super) enum Transition {
     Maximize(Rect),
@@ -8,7 +9,7 @@ pub(super) enum Transition {
 }
 #[derive(Default)]
 pub(super) struct State {
-    pub sprite: Option<([u32; 4], Vec<u32>)>,
+    pub sprite: Option<([u32; 4], Arc<[u32]>)>,
     pub hidden: bool,
     pub restore: Option<Rect>,
     pub transition: Option<Transition>,
@@ -52,7 +53,7 @@ impl Window {
             ]
         }
     }
-    fn sprite(&self) -> Option<&[u32]> {
+    fn sprite(&self) -> Option<&Arc<[u32]>> {
         let (key, data) = self.chrome.sprite.as_ref()?;
         (*key == self.sprite_key()).then_some(data)
     }
@@ -69,12 +70,15 @@ impl Window {
     }
 }
 
-const TILE: u32 = 48;
-const BAR: u32 = 30;
+pub(super) const TILE: u32 = 48;
+pub(super) const BAR: u32 = 30;
 impl Display {
     fn unhide(&mut self, index: usize) {
         let mut w = self.stack.remove(index);
         w.chrome.hidden = false;
+        if let Some(d) = &mut self.damage {
+            d.expose(&w);
+        }
         self.cancel_drag();
         self.wm.set_focus(Some((w.owner, w.id)));
         self.stack.push(w);
@@ -98,19 +102,28 @@ impl Display {
                 .map(move |n| (n * TILE, self.size.height - BAR)),
         )
     }
-    pub(super) fn paint_shelf(&self, p: &mut [u32]) {
-        for (w, (left, top)) in self
-            .stack
+    pub(super) fn shelf(&self) -> impl Iterator<Item = (u32, u32, &Arc<[u32]>)> {
+        self.stack
             .iter()
             .rev()
             .filter(|w| w.chrome.hidden)
             .zip(self.slots())
-        {
-            let Some(src) = w.sprite() else { continue };
-            for y in 0..BAR {
-                let dst = ((top + y) * self.size.width + left) as usize;
-                p[dst..dst + TILE as usize]
-                    .copy_from_slice(&src[(y * TILE) as usize..((y + 1) * TILE) as usize]);
+            .filter_map(|(w, (x, y))| Some((x, y, w.sprite()?)))
+    }
+
+    pub(super) fn paint_shelf(&self, p: &mut [u32], x: u32, y: u32, width: u32) {
+        let height = p.len() as u32 / width;
+        for (left, top, src) in self.shelf() {
+            let start = left.max(x);
+            let end = (left + TILE).min(x + width);
+            if start >= end {
+                continue;
+            }
+            let count = (end - start) as usize;
+            for row in top.max(y)..(top + BAR).min(y + height) {
+                let dst = ((row - y) * width + (start - x)) as usize;
+                let offset = ((row - top) * TILE + (start - left)) as usize;
+                p[dst..dst + count].copy_from_slice(&src[offset..offset + count]);
             }
         }
     }
@@ -184,6 +197,11 @@ impl Display {
             .unwrap();
         self.cancel_drag();
         let mut w = self.stack.remove(index);
+        if button != 0 {
+            if let Some(d) = &mut self.damage {
+                d.expose(&w);
+            }
+        }
         match button {
             0 => {
                 self.wm.emit((owner, id), 5, 0, 0);

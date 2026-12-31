@@ -32,10 +32,15 @@ fn main() -> Result<(), String> {
         (x12_wire::CAP_TEXT, "UTF-8 text input"),
         (x12_wire::CAP_INPUT_STATE, "Input transitions"),
         (x12_wire::CAP_CLIPBOARD, "UTF-8 clipboard"),
+        (x12_wire::CAP_EGL_PRESENT, "EGL linear ARGB8888 composition"),
         (x12_wire::CAP_DMA_SYSTEM, "System DMA-BUF snapshot"),
         (
             x12_wire::CAP_PRIME_ASYNC,
             "VirtIO asynchronous direct scanout",
+        ),
+        (
+            x12_wire::CAP_PRIME_RETAINED,
+            "VirtIO retained scanout buffers",
         ),
         (x12_wire::CAP_PRIME, "VirtIO direct scanout"),
         (x12_wire::CAP_PRIME_RELEASE, "VirtIO scanout release events"),

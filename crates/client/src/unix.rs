@@ -4,6 +4,72 @@ use std::os::{
     unix::net::UnixStream,
 };
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+impl Client {
+    /// Present completed straight-alpha linear ARGB8888 storage at offset zero.
+    /// Success releases the buffer after sampling. Abandon it on transport loss.
+    pub fn egl_present(
+        &mut self,
+        window: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<(), i32> {
+        if self.socket.is_none()
+            || self.capabilities().unwrap_or_default() & x12_wire::CAP_EGL_PRESENT == 0
+        {
+            return Err(1);
+        }
+        let data = [window, width, height, pitch]
+            .into_iter()
+            .flat_map(u32::to_be_bytes)
+            .collect();
+        self.call_transport(x12_wire::EGL_PRESENT, data, 0, Some(file))
+            .map(|_| ())
+    }
+
+    fn retained_call(
+        &mut self,
+        op: u16,
+        words: &[u32],
+        file: Option<&std::fs::File>,
+    ) -> Result<(), i32> {
+        let required = x12_wire::prime_caps(op).ok_or(1)?;
+        if self.socket.is_none() || self.capabilities().unwrap_or_default() & required != required {
+            return Err(1);
+        }
+        let data = words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        self.call_transport(op, data, 0, file).map(|_| ())
+    }
+
+    /// Name a native-size linear VirtIO XRGB8888 buffer in this session.
+    pub fn prime_register(
+        &mut self,
+        id: u32,
+        file: &std::fs::File,
+        width: u32,
+        height: u32,
+        pitch: u32,
+    ) -> Result<(), i32> {
+        self.retained_call(
+            x12_wire::PRIME_REGISTER,
+            &[id, width, height, x12_wire::XRGB8888, pitch, 0, 0],
+            Some(file),
+        )
+    }
+
+    /// Submit completed storage. Wait for PRIME_RELEASE before rewriting it.
+    pub fn prime_present(&mut self, window: u32, id: u32, cookie: u32) -> Result<(), i32> {
+        self.retained_call(x12_wire::PRIME_PRESENT, &[window, id, cookie], None)
+    }
+
+    /// Remove the name only. Outstanding releases still apply.
+    pub fn prime_forget(&mut self, id: u32) -> Result<(), i32> {
+        self.retained_call(x12_wire::PRIME_FORGET, &[id], None)
+    }
+}
+
 impl Client {
     /// Try tracked scanout for the dimensions of the prepared fallback image.
     /// True means wait for release. False means ordinary Present succeeded.

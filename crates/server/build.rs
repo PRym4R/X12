@@ -1,51 +1,63 @@
-#[cfg(feature = "kms")]
-fn main() {
-    use std::{env, path::PathBuf, process::Command};
+use std::{env, path::PathBuf, process::Command};
+
+fn backend(name: &str, packages: &[&str]) {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    println!("cargo:rerun-if-changed=src/kms.c");
+    let source = format!("src/{name}.c");
+    println!("cargo:rerun-if-changed={source}");
     println!("cargo:rerun-if-env-changed=PKG_CONFIG_PATH");
     let flags = Command::new("pkg-config")
-        .args(["--cflags", "--libs-only-L", "libdrm"])
+        .args(["--cflags", "--libs-only-L", "--libs-only-l"])
+        .args(packages)
         .output()
-        .expect("kms requires pkg-config");
+        .expect("native backends require pkg-config");
     assert!(
         flags.status.success(),
-        "kms requires libdrm development headers"
+        "{name} requires development packages for {}",
+        packages.join(", ")
     );
     let mut cc = Command::new("cc");
-    for flag in String::from_utf8(flags.stdout).unwrap().split_whitespace() {
+    let flags = String::from_utf8(flags.stdout).unwrap();
+    let mut libs = Vec::new();
+    for flag in flags.split_whitespace() {
         if let Some(dir) = flag.strip_prefix("-L") {
             println!("cargo:rustc-link-search=native={dir}");
+        } else if let Some(lib) = flag.strip_prefix("-l") {
+            libs.push(lib);
         } else {
             cc.arg(flag);
         }
     }
-    let object = out.join("kms.o");
+    let object = out.join(format!("{name}.o"));
     assert!(cc
-        .args([
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fPIC",
-            "-c",
-            "src/kms.c",
-            "-o"
-        ])
+        .args(["-Wall", "-Wextra", "-Werror", "-fPIC", "-c"])
+        .arg(source)
+        .arg("-o")
         .arg(&object)
         .status()
         .unwrap()
         .success());
     assert!(Command::new("ar")
         .arg("crs")
-        .arg(out.join("libkms_output.a"))
+        .arg(out.join(format!("lib{name}_output.a")))
         .arg(object)
         .status()
         .unwrap()
         .success());
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=kms_output");
-    println!("cargo:rustc-link-lib=drm");
+    println!("cargo:rustc-link-lib=static={name}_output");
+    for lib in libs {
+        println!("cargo:rustc-link-lib={lib}");
+    }
 }
 
-#[cfg(not(feature = "kms"))]
-fn main() {}
+fn main() {
+    if cfg!(feature = "kms") {
+        backend("kms", &["libdrm"]);
+    }
+    if cfg!(feature = "egl") {
+        println!("cargo:rerun-if-changed=src/egl_formats.h");
+        println!("cargo:rerun-if-changed=src/egl.h");
+        backend("compositor", &["libdrm", "egl", "glesv2", "gbm"]);
+        backend("egl", &["libdrm", "egl", "glesv2", "gbm"]);
+    }
+}

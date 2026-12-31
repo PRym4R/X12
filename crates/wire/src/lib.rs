@@ -23,6 +23,12 @@ pub const CAP_PRIME_FENCED: u32 = 2097152;
 pub const PRIME_FENCED: u16 = 36;
 pub const CAP_PRIME_ASYNC: u32 = 4194304;
 pub const PRIME_ASYNC: u16 = 37;
+pub const CAP_PRIME_RETAINED: u32 = 8388608;
+pub const PRIME_REGISTER: u16 = 38;
+pub const PRIME_PRESENT: u16 = 39;
+pub const PRIME_FORGET: u16 = 40;
+pub const CAP_EGL_PRESENT: u32 = 16777216;
+pub const EGL_PRESENT: u16 = 41;
 pub const PRIME_DONE: u16 = 6;
 
 /// Additional capability bits are explicit so older servers supporting
@@ -31,6 +37,7 @@ pub fn prime_caps(op: u16) -> Option<u32> {
     let tracked = CAP_PRIME | CAP_PRIME_RELEASE;
     Some(match op {
         PRIME_FLIP | PRIME_END => CAP_PRIME,
+        PRIME_REGISTER | PRIME_PRESENT | PRIME_FORGET => tracked | CAP_PRIME_RETAINED,
         PRIME_TRACKED => tracked,
         PRIME_ASYNC => tracked | CAP_PRIME_ASYNC,
         PRIME_ACQUIRE => tracked | CAP_PRIME_ACQUIRE,
@@ -202,4 +209,14 @@ fn combined_fences_require_independent_negotiation() {
         prime_caps(PRIME_TRACKED),
         Some(CAP_PRIME | CAP_PRIME_RELEASE)
     );
+}
+
+#[test]
+fn retained_scanout_requires_tracked_release_and_opt_in() {
+    for op in 38..=40 {
+        assert_eq!(
+            prime_caps(op),
+            Some(CAP_PRIME | CAP_PRIME_RELEASE | CAP_PRIME_RETAINED)
+        );
+    }
 }

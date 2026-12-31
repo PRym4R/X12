@@ -639,3 +639,64 @@ pub unsafe extern "C" fn x12_queue_rgb(
         Err(code) => code,
     }
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_register(
+    c: *mut Client,
+    id: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).prime_register(id, &file, width, height, pitch)
+        .err()
+        .unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_present(
+    c: *mut Client,
+    window: u32,
+    id: u32,
+    cookie: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    (*c).prime_present(window, id, cookie).err().unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_prime_forget(c: *mut Client, id: u32) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    (*c).prime_forget(id).err().unwrap_or(0)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[no_mangle]
+pub unsafe extern "C" fn x12_egl_present(
+    c: *mut Client,
+    window: u32,
+    fd: i32,
+    width: u32,
+    height: u32,
+    pitch: u32,
+) -> i32 {
+    if c.is_null() {
+        return -1;
+    }
+    let Ok(file) = duplicate_fd(fd) else { return 2 };
+    (*c).egl_present(window, &file, width, height, pitch)
+        .err()
+        .unwrap_or(0)
+}

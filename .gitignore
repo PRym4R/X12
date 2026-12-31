@@ -1,8 +1,36 @@
+# Local references, experiments and VM state
 /govnokod/
 /scripts/run.ps1
-*.exe
-*.qcow2
-/target/
-__pycache__/
 /experiments/windows/bin/
 /local-data/
+*.qcow2
+*.qcow2.*
+
+# Build and test output
+/target/
+*.exe
+*.o
+*.a
+*.so
+*.py[cod]
+__pycache__/
+.pytest_cache/
+*.log
+*.tmp
+*.swp
+*~
+core
+core.[0-9]*
+.DS_Store
+
+# Private machine settings and credentials
+/.aws/
+/.codex/
+/.agents/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx

@@ -70,6 +70,12 @@ pub fn render(
     #[cfg(feature = "kms")]
     let (prime_tx, prime_rx) = mpsc::sync_channel::<super::prime::Request>(1);
     let bundled = dir.is_none();
+    #[cfg(feature = "egl")]
+    let mut compositor = if bundled {
+        None
+    } else {
+        super::display::compositor::Renderer::configured()
+    };
     let (lw, lh) = if bundled { (640, 400) } else { (w, h) };
     shared.lock().unwrap().size = super::display::Size {
         width: lw as u32,
@@ -122,6 +128,12 @@ pub fn render(
                 d.prime_syncobj = capable;
                 d.prime = Some(prime_tx);
             }
+        }
+        #[cfg(feature = "egl")]
+        if compositor.as_ref().is_some_and(|c| c.imports_enabled())
+            && std::env::var("X12_PRIME").as_deref() != Ok("virtio")
+        {
+            shared.lock().unwrap().egl_import = true;
         }
         shared.lock().unwrap().track_damage();
         if std::env::var("X12_SCALE_STDIN").as_deref() == Ok("1") {
@@ -213,6 +225,7 @@ pub fn render(
         d.apply_initial_focus(4, 1);
     }
     if bundled {
+        shared.lock().unwrap().track_damage();
         for entry in fs::read_dir("/dev/input")? {
             let path = entry?.path();
             if !path
@@ -251,11 +264,6 @@ pub fn render(
     let manager = shared.lock().unwrap().controller.clone();
     let mut modifiers = 0u32;
     let mut full = true;
-    let scaled = shared
-        .lock()
-        .unwrap()
-        .output
-        .is_some_and(|(_, n, d)| n != d);
     let mut repaint = false;
     let mut previous = (x as usize, y as usize);
     let mut samples = [0; 2];
@@ -276,51 +284,104 @@ pub fn render(
         if request.as_ref().is_some_and(|r| r.buffer.is_none()) {
             full = true;
         }
+        #[cfg(feature = "egl")]
+        if repaint && console.as_ref().is_some_and(|c| !c.active) {
+            if let Some(job) = shared.lock().unwrap().egl_pending.take() {
+                job.reject(3);
+            }
+        }
         if console.as_ref().is_none_or(|c| c.active) && (full || repaint || pos != previous) {
             let start = Instant::now();
             let mut bands = Vec::new();
             let mut flips = Vec::new();
-            if !bundled && (full || repaint) {
-                let mut display = shared.lock().unwrap();
-                let patches = display.patches(full);
-                if let Some(patches) = patches {
-                    flips = std::mem::take(&mut display.waiting);
-                    drop(display);
-                    let step = bpp / 8;
-                    for (x, y, width, pixels) in patches {
-                        for (dy, row) in pixels.chunks_exact(width as usize).enumerate() {
-                            let offset = (y as usize + dy) * stride + x as usize * step;
-                            if let Some(range) = update_row(&mut scene, offset, step, row) {
-                                bands.push(range);
-                            }
-                        }
-                    }
-                } else {
-                    full = true;
-                }
-            }
-            if full {
+            let mut composed = false;
+            if bundled && (full || repaint) {
                 if let Some(renderer) = decor.as_mut() {
                     if let Err(err) = renderer.refresh(&shared) {
                         eprintln!("Decorator offline: {err}");
                         decor = None;
                     }
                 }
-                let pixels = {
+                if !full {
                     let mut display = shared.lock().unwrap();
-                    flips = std::mem::take(&mut display.waiting);
-                    if scaled {
-                        display.compose(None, 0, 0, w as u32, h as u32, true)
+                    if let Some(patches) = display.patches(false) {
+                        flips = std::mem::take(&mut display.waiting);
+                        drop(display);
+                        for patch in patches {
+                            update_scaled_patch(
+                                &mut scene,
+                                (origin, stride, bpp / 8),
+                                &columns,
+                                (lh, vh),
+                                patch,
+                                &mut bands,
+                            );
+                        }
                     } else {
-                        display.desktop()
+                        full = true;
                     }
-                };
-                for row in 0..vh {
-                    let src = (row * lh / vh) * lw;
-                    for (col, &sx) in columns.iter().enumerate() {
-                        let p = pixels[src + sx].to_le_bytes();
-                        let at = origin + row * stride + col * (bpp / 8);
-                        scene[at..at + bpp / 8].copy_from_slice(&p[..bpp / 8]);
+                }
+            }
+            if !bundled && (full || repaint) {
+                let mut display = shared.lock().unwrap();
+                #[cfg(feature = "egl")]
+                let gpu = compositor.as_ref().and_then(|_| display.egl_scene(full));
+                #[cfg(feature = "egl")]
+                let use_gpu = gpu.is_some();
+                #[cfg(not(feature = "egl"))]
+                let use_gpu = false;
+                #[cfg(feature = "egl")]
+                let pending = display.egl_pending.take().and_then(|job| {
+                    if use_gpu {
+                        Some(job)
+                    } else {
+                        job.reject(4);
+                        None
+                    }
+                });
+                // Reset damage and capture completions with the same scene.
+                let patches = if use_gpu { None } else { display.patches(full) };
+                if use_gpu || patches.is_some() {
+                    flips = std::mem::take(&mut display.waiting);
+                }
+                drop(display);
+                #[cfg(feature = "egl")]
+                if !use_gpu {
+                    if let Some(renderer) = &mut compositor {
+                        renderer.clear_cache();
+                    }
+                }
+                #[cfg(feature = "egl")]
+                let patches = gpu
+                    .map(|s| s.draw_patches(&mut compositor, pending, &shared))
+                    .or(patches);
+                if let Some(patches) = patches {
+                    composed = true;
+                    apply_patches(&mut scene, stride, bpp / 8, patches, &mut bands);
+                } else {
+                    full = true;
+                }
+            }
+            if full && !composed {
+                let mut display = shared.lock().unwrap();
+                flips = std::mem::take(&mut display.waiting);
+                if bundled {
+                    display.take_damage(true);
+                }
+                if bundled || !render_packed(&display, &mut scene, stride, bpp / 8) {
+                    let pixels = if bundled {
+                        display.desktop()
+                    } else {
+                        display.compose(None, 0, 0, w as u32, h as u32, true)
+                    };
+                    drop(display);
+                    for row in 0..vh {
+                        let src = (row * lh / vh) * lw;
+                        for (col, &sx) in columns.iter().enumerate() {
+                            let p = pixels[src + sx].to_le_bytes();
+                            let at = origin + row * stride + col * (bpp / 8);
+                            scene[at..at + bpp / 8].copy_from_slice(&p[..bpp / 8]);
+                        }
                     }
                 }
             }
@@ -540,8 +601,7 @@ pub fn render(
                 action = 0;
             }
             match (kind, code) {
-                (u16::MAX, _) if !bundled => repaint = true,
-                (u16::MAX, _) => full = true,
+                (u16::MAX, _) => repaint = true,
                 (2, 6 | 8) => {
                     let (px, py) = display.logical_point(x as u32, y as u32);
                     let (dx, dy) = if code == 6 { (v, 0) } else { (0, v) };
@@ -556,14 +616,17 @@ pub fn render(
                     }
                     let (ox, oy) = display.logical_point(old.0 as u32, old.1 as u32);
                     let (lx, ly) = display.logical_point(x as u32, y as u32);
-                    full |= display.move_focus(lx as i32 - ox as i32, ly as i32 - oy as i32, true);
+                    if display.move_focus(lx as i32 - ox as i32, ly as i32 - oy as i32, true) {
+                        repaint = true;
+                    }
                     display.pointer_motion(lx, ly);
                 }
                 (1, 272) if v == 1 => {
                     let (x, y) = display.logical_point(x as u32, y as u32);
                     drop(display);
                     manager.press(&shared, x, y);
-                    full = true;
+                    full |= !bundled;
+                    repaint = true;
                 }
                 (1, _) if action == 2 => {
                     drop(display);
@@ -587,16 +650,20 @@ pub fn render(
                 }
                 (1, 272) => {
                     display.release();
-                    full = true;
+                    repaint = true;
                 }
                 (1, _) => match action {
                     1 => {
                         display.cancel_drag();
-                        full = true;
+                        repaint = true;
                     }
                     3 => display.resize_focus(dx, dy),
-                    4 => full |= display.move_focus(dx, dy, false),
-                    5 => full |= display.restore_recent(),
+                    4 => {
+                        if display.move_focus(dx, dy, false) {
+                            repaint = true;
+                        }
+                    }
+                    5 => repaint |= display.restore_recent(),
                     6 => display.key(code as u32),
                     _ => continue,
                 },
@@ -605,6 +672,80 @@ pub fn render(
         }
     }
     Ok(())
+}
+
+// Standalone XRGB8888 on little-endian x86-64. Keep the conversion
+// path for padded rows, unaligned storage and 24-bit framebuffers.
+fn render_packed(
+    display: &crate::display::Display,
+    scene: &mut [u8],
+    stride: usize,
+    step: usize,
+) -> bool {
+    let size = display.native();
+    if step != 4
+        || stride != size.width as usize * 4
+        || scene.len() != stride * size.height as usize
+    {
+        return false;
+    }
+    // SAFETY: every u32 bit pattern is valid. align_to_mut splits off
+    // unaligned bytes and the scene is exclusively borrowed for the draw.
+    let ([], pixels, []) = (unsafe { scene.align_to_mut::<u32>() }) else {
+        return false;
+    };
+    display.compose_full_into(pixels);
+    true
+}
+
+#[cfg(test)]
+#[path = "render_bench.rs"]
+mod render_bench;
+
+fn apply_patches(
+    scene: &mut [u8],
+    stride: usize,
+    step: usize,
+    patches: Vec<(u32, u32, u32, Vec<u32>)>,
+    bands: &mut super::output::Bands,
+) {
+    for (x, y, width, pixels) in patches {
+        for (dy, row) in pixels.chunks_exact(width as usize).enumerate() {
+            let offset = (y as usize + dy) * stride + x as usize * step;
+            if let Some(range) = update_row(scene, offset, step, row) {
+                bands.push(range);
+            }
+        }
+    }
+}
+
+// Use the same nearest-neighbour samples as the full demo frame. Bands
+// include the letterbox offset and refer to the entire framebuffer.
+fn update_scaled_patch(
+    scene: &mut [u8],
+    (origin, stride, step): (usize, usize, usize),
+    columns: &[usize],
+    (logical_height, height): (usize, usize),
+    (x, y, w, pixels): (u32, u32, u32, Vec<u32>),
+    bands: &mut super::output::Bands,
+) {
+    let (x, y, w) = (x as usize, y as usize, w as usize);
+    let left = columns.partition_point(|&sx| sx < x);
+    let right = columns.partition_point(|&sx| sx < x + w);
+    let edge = |sy: usize| (sy * height).div_ceil(logical_height);
+    let mut row = Vec::with_capacity(right - left);
+    for dy in edge(y)..edge(y + pixels.len() / w) {
+        let src = (dy * logical_height / height - y) * w;
+        row.clear();
+        row.extend(
+            columns[left..right]
+                .iter()
+                .map(|&sx| pixels[src + (sx - x)]),
+        );
+        if let Some(range) = update_row(scene, origin + dy * stride + left * step, step, &row) {
+            bands.push(range);
+        }
+    }
 }
 
 // A damage rectangle may cover unchanged pixels on either side of a
@@ -632,6 +773,106 @@ fn update_row(
         }
     }
     (first < last).then_some(first..last)
+}
+
+#[test]
+fn packed_refresh_replaces_old_pixels_and_tracks_scale() {
+    use crate::{
+        display::{Display, Size},
+        Image,
+    };
+    let mut d = Display::default();
+    d.size = Size {
+        width: 96,
+        height: 64,
+    };
+    d.output = Some((d.size, 1, 1));
+    let mut storage = vec![0u8; 96 * 64 * 4 + 4];
+    let offset = storage.as_ptr().align_offset(4);
+    assert!(!render_packed(
+        &d,
+        &mut storage[offset + 1..offset + 1 + 96 * 64 * 4],
+        96 * 4,
+        4
+    ));
+    let scene = &mut storage[offset..offset + 96 * 64 * 4];
+    assert!(!render_packed(&d, scene, 96 * 4 + 4, 4));
+    assert!(!render_packed(&d, scene, 96 * 3, 3));
+    let mut check = |d: &Display| {
+        scene.fill(0xa5);
+        assert!(render_packed(d, scene, 96 * 4, 4));
+        let expected = d.compose(None, 0, 0, 96, 64, true);
+        for (pixel, value) in scene.chunks_exact(4).zip(expected) {
+            assert_eq!(pixel, value.to_le_bytes());
+        }
+    };
+    check(&d);
+    let mut bg = Image {
+        id: 1,
+        w: 96,
+        h: 64,
+        pixels: (0..96 * 64).map(|i| i * 701).collect(),
+    };
+    d.insert_window(1, 1, 0, 0, 96, 64).unwrap();
+    d.execute(1, 8, &[1, 1], Some(&bg)).unwrap();
+    check(&d);
+    let top = Image {
+        id: 1,
+        w: 40,
+        h: 30,
+        pixels: vec![0x80446688; 40 * 30],
+    };
+    d.insert_window(2, 1, -4, 10, 40, 30).unwrap();
+    d.execute(2, 8, &[1, 1], Some(&top)).unwrap();
+    check(&d);
+    bg.pixels[96 * 64 - 1] |= 0x80000000;
+    d.execute(1, 8, &[1, 1], Some(&bg)).unwrap();
+    check(&d);
+    d.change_scale("3/2").unwrap();
+    check(&d);
+    d.disconnect(1);
+    check(&d);
+}
+
+#[test]
+fn scaled_patches_match_letterboxed_frame() {
+    for (width, height) in [(8, 5), (16, 10), (40, 25), (48, 30)] {
+        let columns: Vec<_> = (0..width).map(|col| col * 16 / width).collect();
+        for step in [3, 4] {
+            let stride = width * step + 11;
+            let origin = stride + step;
+            let mut scene = vec![0x55; stride * (height + 2)];
+            let mut output = scene.clone();
+            let mut expected = scene.clone();
+            for (x, y, w, h) in [(0, 0, 1, 1), (3, 1, 8, 7), (15, 9, 1, 1), (7, 4, 9, 6)] {
+                let pixels: Vec<u32> = (0..w * h).map(|i| 0x123400 + i).collect();
+                let mut bands = Vec::new();
+                update_scaled_patch(
+                    &mut scene,
+                    (origin, stride, step),
+                    &columns,
+                    (10, height),
+                    (x, y, w, pixels.clone()),
+                    &mut bands,
+                );
+                for band in bands {
+                    output[band.clone()].copy_from_slice(&scene[band]);
+                }
+                for dy in 0..height {
+                    for dx in 0..width {
+                        let (sx, sy) = ((dx * 16 / width) as u32, (dy * 10 / height) as u32);
+                        if (x..x + w).contains(&sx) && (y..y + h).contains(&sy) {
+                            let at = origin + dy * stride + dx * step;
+                            let p = pixels[((sy - y) * w + sx - x) as usize];
+                            expected[at..at + step].copy_from_slice(&p.to_le_bytes()[..step]);
+                        }
+                    }
+                }
+                assert_eq!(output, expected);
+                assert_eq!(scene, expected);
+            }
+        }
+    }
 }
 
 #[test]

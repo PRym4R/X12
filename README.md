@@ -68,12 +68,12 @@ experimental protocol drafts can still change. The default renderer uses
 the CPU. The [optional display backends](docs/DISPLAY.md) take control of
 the screen, so test them in a disposable virtual machine.
 
-The current work focuses on passing frames directly to a virtual display
-and telling applications when they can safely reuse each frame. The latest
-[asynchronous display path](protocol/draft-0.2.md#asynchronous-direct-scanout-core-37)
-and [combined synchronization](protocol/draft-0.2.md#combined-fences-core-36)
-still need testing in a VirtIO guest. Physical GPU validation and
-multi-monitor support are on the [roadmap](docs/ROADMAP.md).
+The [VirtIO tests](docs/DISPLAY.md#virtio-validation-results) cover
+asynchronous scanout and combined synchronization in a guest.
+[Physical EGL tests](docs/DISPLAY.md#physical-egl-validation) on Intel HD
+Graphics 405 verified buffer import, composition and reuse with file-backed
+output. Physical scanout synchronization and multi-monitor support remain
+on the [roadmap](docs/ROADMAP.md).
 
 ## Explore the project
 

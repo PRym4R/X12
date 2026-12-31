@@ -1,4 +1,5 @@
 .gitignore
+AGENTS.md
 CONTRIBUTING.md
 .github/workflows/linux.yml
 Doxyfile
@@ -46,7 +47,13 @@ crates/server/src/evdev.rs
 crates/server/src/local.rs
 crates/server/src/main.rs
 crates/server/src/dma.rs
+crates/server/src/compositor.c
+crates/server/src/display/compositor.rs
+crates/server/src/egl.c
+crates/server/src/egl.h
+crates/server/src/egl_formats.h
 crates/server/src/prime.rs
+crates/server/src/render_bench.rs
 crates/server/src/manager.rs
 crates/wire/Cargo.toml
 crates/wire/src/lib.rs
@@ -99,6 +106,10 @@ tests/fbdev.py
 tests/input.py
 tests/info.py
 tests/kms.py
+tests/egl-client.c
+tests/egl-compose.py
+tests/egl-formats.c
+tests/egl-import.c
 tests/prime.c
 tests/prime-client.c
 tests/prime-wire.py

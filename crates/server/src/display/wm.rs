@@ -291,8 +291,15 @@ impl Display {
             .unwrap();
         let mut win = self.stack.remove(index);
         let [flags, left, top] = action;
+        // A policy click can both reposition and raise a window.
+        if let Some(d) = &mut self.damage {
+            d.expose(&win);
+        }
         win.x = left as i32;
         win.y = top as i32;
+        if let Some(d) = &mut self.damage {
+            d.expose(&win);
+        }
         self.wm.set_focus((flags & 1 != 0).then_some((owner, id)));
         self.wm.dragging = flags & 4 != 0;
         let grip = self.wm.geometry.grip;
@@ -505,6 +512,9 @@ impl Display {
             if win.chrome.restore.is_some() {
                 return false;
             }
+            if let Some(damage) = &mut self.damage {
+                damage.expose(win);
+            }
             win.x = win
                 .x
                 .saturating_add(dx)
@@ -513,6 +523,9 @@ impl Display {
                 .y
                 .saturating_add(dy)
                 .clamp(0, self.size.height.saturating_sub(win.h) as i32);
+            if let Some(damage) = &mut self.damage {
+                damage.expose(win);
+            }
             return true;
         }
         false
@@ -545,18 +558,35 @@ impl Display {
     }
     pub fn desktop(&self) -> Vec<u32> {
         let mut p = self.snapshot(None, 0, 0, self.size.width, self.size.height);
-        if let Some((key, rects)) = &self.overlay {
-            if Some(*key) == self.overlay_key() {
-                for &[x, y, w, h, rgb] in rects {
-                    for row in y..y + h {
-                        let i = (row * self.size.width + x) as usize;
-                        p[i..i + w as usize].fill(rgb);
-                    }
-                }
+        self.paint_overlay(&mut p, 0, 0, self.size.width);
+        self.paint_shelf(&mut p, 0, 0, self.size.width);
+        p
+    }
+
+    pub(super) fn active_overlay(&self) -> &[[u32; 5]] {
+        match &self.overlay {
+            Some((key, rects)) if Some(*key) == self.overlay_key() => rects,
+            _ => &[],
+        }
+    }
+
+    pub(super) fn paint_overlay(&self, pixels: &mut [u32], x: u32, y: u32, width: u32) {
+        let rects = self.active_overlay();
+        if rects.is_empty() {
+            return;
+        }
+        let height = pixels.len() as u32 / width;
+        for &[rx, ry, rw, rh, rgb] in rects {
+            let left = rx.max(x);
+            let right = (rx + rw).min(x + width);
+            if left >= right {
+                continue;
+            }
+            for row in ry.max(y)..(ry + rh).min(y + height) {
+                let start = ((row - y) * width + (left - x)) as usize;
+                pixels[start..start + (right - left) as usize].fill(rgb);
             }
         }
-        self.paint_shelf(&mut p);
-        p
     }
 }
 

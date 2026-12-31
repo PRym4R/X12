@@ -44,6 +44,8 @@ Bit value 524288 enables a Linux sync_file acquire fence with both PRIME bits.
 Bit value 1048576 enables DRM syncobj release fences with both PRIME bits.
 Bit value 2097152 enables combined fences with all four preceding PRIME bits.
 Bit value 4194304 enables asynchronous direct scanout with PRIME and PRIME_RELEASE.
+Bit value 8388608 enables retained VirtIO buffers with PRIME and PRIME_RELEASE.
+Bit value 16777216 enables synchronous linear ARGB8888 EGL composition.
 No feature bit grants access to another session. The server returns
 the intersection of supported and requested bits. Required bits take
 precedence if a bit appears in both masks. Unrequested features stay off.
@@ -403,6 +405,78 @@ in b. Only release authorizes reuse. A presented buffer can remain active
 until another submission, composition or VT pause. Do not wait for its
 release before supplying a replacement from different storage. Disconnect
 or uncertain flip completion requires abandoning outstanding storage.
+
+### Retained VirtIO scanout (core 38 through 40)
+
+Require PRIME, PRIME_RELEASE and PRIME_RETAINED (8388608) on an opt-in
+VirtIO KMS Unix socket. The capability selects one native-size linear
+XRGB8888 plane at offset zero. It does not negotiate EGL import. With
+older servers, use PrimeTracked if available or present a software image.
+
+All fields are big-endian u32 words. Success replies have empty bodies.
+
+* PrimeRegister (38) takes `id width height format pitch modifierHi modifierLo`
+  and one DMA-BUF descriptor. Use format 1 and both modifier words zero.
+  The server checks storage as for PrimeTracked. It retains a reference,
+  so the caller can close its descriptor after success. Registration does
+  not submit pixels. Nonzero IDs belong to this connection. Each connection
+  can register four names and 64 MiB total, charging the full exported
+  allocation for each name, including aliases.
+* PrimePresent (39) takes `window id cookie` without descriptors. Finish
+  writing before submission. The reply, scene requirements, active storage
+  and cookie conflicts, and PrimeRelease events follow PrimeTracked.
+  Only release allows another write. Submit again by ID after release.
+* PrimeForget (40) takes `id` without descriptors. It removes the name
+  and returns the registration budget immediately. An active scanout holds
+  its own reference. Forgetting or rebinding the name never implies release,
+  ends scanout or overrides alias checks. Match releases by window and
+  cookie independently of ID reuse.
+
+Error 1 covers missing capabilities or unsupported layouts. Error 2 covers
+malformed bodies, zero IDs, duplicate registrations, missing descriptors,
+invalid dimensions or pitch, zero cookies and active conflicts. Error 3
+covers registration or queue limits and descriptor duplication failure.
+Error 4 covers unknown IDs or an ineligible target. Failed registration
+leaves existing names unchanged. Disconnect drops registrations. Abandon
+outstanding storage on disconnect or uncertain completion.
+
+## EGL window presentation (core 41)
+
+EglPresent requires EGL_PRESENT (16777216) on a trusted Linux x86-64
+Unix socket. This optional capability selects one packed linear
+DRM_FORMAT_ARGB8888 plane, modifier zero, offset zero, straight alpha,
+BGRA byte order. It is independent of PRIME and DMA_SYSTEM. The server
+requires explicit [EGL import configuration](../docs/DISPLAY.md#client-dma-buf-composition).
+When unavailable, continue using ordinary software uploads and Present.
+
+Send four big-endian u32 words `window width height pitch` and exactly one
+DMA-BUF via SCM_RIGHTS on the first byte. Complete all producer writes
+before submission. The caller must own a window with a previously presented
+snapshot and matching 1:1 dimensions. The whole scene must be eligible for
+EGL composition. Width and height must be positive and at most 4096 and
+2160 respectively. Pitch in bytes must be divisible by four and between
+4 × width and 32768 inclusive. Storage must cover pitch × height and fit
+within 64 MiB. The producer is responsible for declaring the true layout.
+
+The display worker samples the imported texture while composing the
+window. The server preserves its unblended pixels for future repaints
+and owner-filtered reads, including parts outside the visible output.
+The session's mutable image is unchanged. A subsequent partial Present
+uses the new window snapshot as its baseline. At most one submission
+can wait behind the current draw per display.
+
+An empty success reply releases the buffer after sampling. It makes no
+promise about physical scanout and generates no release event. Keep
+storage immutable until the reply. On disconnect, timeout or uncertain
+completion abandon the storage. A recoverable error leaves the previous
+snapshot in place and permits reuse.
+
+* Error 1 covers missing support or a rejected driver import.
+* Error 2 covers malformed requests, missing storage, wrong dimensions,
+  pitch or storage type and short buffers.
+* Error 3 covers storage limits, a busy queue, pending asynchronous
+  presentation on this window or a paused VT.
+* Error 4 covers missing windows, missing initial content or an ineligible scene.
 
 ## System-heap DMA-BUF snapshot
 

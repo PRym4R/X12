@@ -136,7 +136,8 @@ impl Renderer {
                 .chunks_exact(4)
                 .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
                 .collect();
-            let mut d = shared.lock().unwrap();
+            let mut display = shared.lock().unwrap();
+            let d = &mut *display;
             if let Some(w) = d
                 .stack
                 .iter_mut()
@@ -146,6 +147,11 @@ impl Renderer {
                     if !w.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, &src)) {
                         continue;
                     }
+                }
+                // The window may have appeared after the previous helper
+                // request, so its first frame may lack the controls.
+                if let Some(damage) = &mut d.damage {
+                    damage.expose(w);
                 }
                 w.chrome.sprite = Some((key, pixels));
             }
@@ -226,20 +232,43 @@ fn external_buttons_and_thumbnails() {
     }
     shared.lock().unwrap().wm.focus = Some((1, 1));
     renderer.refresh(&shared).unwrap();
-    assert_eq!(shared.lock().unwrap().desktop()[0], 0xffa537);
-    shared.lock().unwrap().wm.corner = Some((20, 10));
+    let update = |d: &mut super::Display, screen: &mut [u32]| {
+        for (x, y, w, pixels) in d.patches(false).unwrap() {
+            for (dy, row) in pixels.chunks_exact(w as usize).enumerate() {
+                let start = (y as usize + dy) * 640 + x as usize;
+                screen[start..start + row.len()].copy_from_slice(row);
+            }
+        }
+        assert_eq!(screen, d.desktop());
+    };
+    let mut screen = {
+        let mut d = shared.lock().unwrap();
+        d.track_damage();
+        assert!(d.patches(true).is_none());
+        let screen = d.desktop();
+        assert_eq!(screen[0], 0xffa537);
+        d.wm.corner = Some((20, 10));
+        screen
+    };
     renderer.refresh(&shared).unwrap();
-    assert_eq!(shared.lock().unwrap().desktop()[89 * 640 + 119], 0xffa537);
     {
         let mut d = shared.lock().unwrap();
+        update(&mut d, &mut screen);
+        assert_eq!(screen[89 * 640 + 119], 0xffa537);
         assert_eq!(d.snapshot(None, 12, 10, 1, 1), [0x172437]);
         assert_eq!(d.snapshot(Some(1), 12, 10, 1, 1), [77]);
         assert!(d.control_press(28, 10));
     }
     renderer.refresh(&shared).unwrap();
-    drop(renderer);
+    {
+        let mut d = shared.lock().unwrap();
+        update(&mut d, &mut screen);
+        assert_eq!(screen[380 * 640 + 12], 77);
+        assert!(d.control_press(12, 380));
+    }
+    renderer.refresh(&shared).unwrap();
     let mut d = shared.lock().unwrap();
-    assert_eq!(d.desktop()[380 * 640 + 12], 77);
-    assert!(d.control_press(12, 380));
+    update(&mut d, &mut screen);
+    assert_eq!(screen[380 * 640 + 12], 0);
     assert_eq!(d.snapshot(Some(1), 12, 10, 1, 1), [77]);
 }

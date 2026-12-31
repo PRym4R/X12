@@ -17,6 +17,7 @@
 
 static int fence = -1;
 static int asynchronous;
+static int retained;
 static int sync_card = -1;
 static uint32_t sync_handles[16];
 
@@ -48,6 +49,15 @@ static void released(X12 *c, unsigned cookie, unsigned reason) {
 }
 
 static void submit(X12 *c, unsigned phase, unsigned cookie) {
+    if (retained && cookie == 13) {
+        /* Reuse the first registration after replacement and local fd close. */
+        assert(!x12_prime_present(c, 1, 11, cookie));
+        assert(!x12_prime_forget(c, 11));
+        assert(x12_prime_present(c, 1, 11, 99) == X12_UNKNOWN);
+        puts("PRIME 0");
+        assert(getchar() == '\n');
+        return;
+    }
     int card = open("/dev/dri/card0", O_RDWR | O_CLOEXEC);
     uint32_t handle, pitch;
     uint64_t size, offset;
@@ -81,7 +91,33 @@ static void submit(X12 *c, unsigned phase, unsigned cookie) {
     assert(x12_prime_flip(c, 1, dma, 800, 600, 3196) == 2);
     assert(x12_present_auto(c, 1, 1, dma, 3196, 99, &direct) == 2 && direct == 99);
     int rc;
-    if (asynchronous && cookie) {
+    if (retained && cookie) {
+        assert(x12_prime_register(c, 0, dma, 800, 600, pitch) == X12_INVALID);
+        assert(!x12_prime_register(c, cookie, dma, 800, 600, pitch));
+        assert(x12_prime_register(c, cookie, dma, 800, 600, pitch) == X12_INVALID);
+        assert(x12_prime_present(c, 1, cookie, 0) == X12_INVALID);
+        if (cookie == 11) {
+            /* Aliases consume a registration each. Failure preserves ID 11. */
+            for (unsigned id = 1; id <= 3; ++id)
+                assert(!x12_prime_register(c, id, dma, 800, 600, pitch));
+            assert(x12_prime_register(c, 4, dma, 800, 600, pitch) == X12_LIMIT);
+            for (unsigned id = 1; id <= 3; ++id)
+                assert(!x12_prime_forget(c, id));
+        }
+        if (cookie == 12)
+            assert(x12_prime_present(c, 1, cookie, 11) == X12_INVALID);
+        rc = x12_prime_present(c, 1, cookie, cookie);
+        direct = 1;
+        assert(!rc);
+        assert(x12_prime_present(c, 1, cookie, cookie+100) == X12_INVALID);
+        if (cookie == 12) {
+            assert(!x12_prime_forget(c, cookie));
+            assert(x12_prime_forget(c, cookie) == X12_UNKNOWN);
+            assert(!x12_prime_register(c, cookie, dma, 800, 600, pitch));
+            assert(x12_prime_present(c, 1, cookie, 99) == X12_INVALID);
+            assert(!x12_prime_forget(c, cookie));
+        }
+    } else if (asynchronous && cookie) {
         if (cookie == 12)
             assert(x12_prime_async(c, 1, dma, 800, 600, pitch, 11) == X12_INVALID);
         assert(!x12_prime_async(c, 1, dma, 800, 600, pitch, cookie));
@@ -161,7 +197,10 @@ int main(int argc, char **argv) {
         assert(sync_card >= 0);
         required |= X12_CAP_PRIME_SYNCOBJ;
     }
-    if (argc == 3 && !strcmp(argv[2], "async")) {
+    if (argc == 3 && !strcmp(argv[2], "retained")) {
+        retained = 1;
+        required |= X12_CAP_PRIME_RETAINED;
+    } else if (argc == 3 && !strcmp(argv[2], "async")) {
         asynchronous = 1;
         required |= X12_CAP_PRIME_ASYNC;
     } else if (argc == 4 || (argc == 3 && sync_card < 0)) {
@@ -201,7 +240,7 @@ int main(int argc, char **argv) {
     }
     puts("PAUSED");
     assert(getchar() == '\n');
-    submit(c, 0, sync_card >= 0 ? 10 : 0);
+    submit(c, 0, sync_card >= 0 || retained ? 10 : 0);
     x12_close(c);
     if (sync_card >= 0) {
         struct timespec now;

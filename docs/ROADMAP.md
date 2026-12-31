@@ -3,13 +3,37 @@
 ## Development sequence
 
 **Current work: stage 4a, GPU buffer transport.** Core 36 combines
-producer and release fences. VirtIO and physical GPU validation of the
-combined path remain open. See the [design overview](DESIGN.md) for the
+producer and release fences. Core 37 separates asynchronous scanout
+completion from buffer release. Both passed the [VirtIO checks](DISPLAY.md#virtio-validation-results).
+Cores 38–40 retain session-local VirtIO buffers for repeated scanout.
+Core 41 adds opt-in EGL presentation. [Driver import and reuse](DISPLAY.md#physical-egl-validation)
+passed on Intel HD Graphics 405. Next, validate a GPU queue waiting on a
+KMS release fence before reusing storage on physical hardware. See the [design overview](DESIGN.md) for the
 current data paths and [quick start](QUICKSTART.md) for a first build.
 
 Stages describe dependencies, independently of release and wire versions.
 Unchecked items are proposed work. The existing Draft 0.2 profile stays
 compatible, including its 1:1 pixel mapping and synchronous upload replies.
+
+### Next ten priorities
+
+1. **Done.** Verify [GBM import, composition and reuse](DISPLAY.md#physical-egl-validation) on Intel HD Graphics 405.
+2. **In progress.** Explicit DMA-BUF reimport and [native fence handoff](DISPLAY.md#native-gpu-fence-handoff)
+   passed. Validate physical KMS retirement before GPU reuse.
+3. Remove CPU copies from the GPU presentation path and verify fallback.
+4. Test hardware cursors and transitions between direct scanout and composition.
+5. Support live resolution changes.
+6. Handle monitor connection and removal.
+7. Support multiple simultaneous outputs.
+8. Test independent fractional scaling and window movement between outputs.
+9. Validate EGL and Vulkan presentation with real applications.
+10. Compare latency, missed refreshes, memory traffic and power on hardware
+    across GPU composition, direct scanout and software fallback.
+
+Keep CPU rendering as a fallback and pixel reference. Defer further 4K
+full-frame tuning until profiling identifies a user-visible bottleneck.
+Without a render node, prepare hardware tests and continue independent
+output work. Software runs cannot complete hardware validation.
 
 ### 1. Baseline
 
@@ -34,7 +58,7 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 - [x] Add [asynchronous direct scanout](../protocol/draft-0.2.md#asynchronous-direct-scanout-core-37).
   Test acceptance, active storage and cookie conflicts, exactly one completion
   and release per frame, and uncertain flip errors with a simulated flip.
-- [ ] Run the VirtIO asynchronous test for replacement, VT pause, dropped
+- [x] Run the VirtIO asynchronous test for replacement, VT pause, dropped
   frames and cookie reuse with real DRM callbacks.
 - [x] Negotiate KMS queue depths of one to four (default two).
   Verify that a stalled reader cannot stall a second session. Define
@@ -94,8 +118,8 @@ compatible, including its 1:1 pixel mapping and synchronous upload replies.
 
 **Validation scope.** The scanout and synchronization checks below ran in
 QEMU with VirtIO GPU and VGEM. The CPU drew the test frames. A Linux
-sync_file controlled by the test simulated producer completion. Physical
-GPU rendering, driver interoperability, latency and end-to-end zero-copy
+sync_file controlled by the test simulated producer completion. Separate EGL checks used a physical Intel GPU with
+file-backed output. Physical scanout, latency and end-to-end zero-copy
 remain unverified. A checked item covers only its stated test.
 
 - [x] [Snapshot a system-heap DMA-BUF](../protocol/draft-0.2.md#system-heap-dma-buf-snapshot)
@@ -110,8 +134,44 @@ remain unverified. A checked item covers only its stated test.
 - [x] [Track direct buffer retirement](../protocol/draft-0.2.md#tracked-scanout-core-33)
   on replacement, composition, overlap and VT release. Select a prepared
   fallback image or direct output per submission in Rust and C.
+- [x] Negotiate [retained VirtIO buffers](../protocol/draft-0.2.md#retained-virtio-scanout-core-38-through-40)
+  in Rust and C. Test descriptor-free resubmission after closing the original
+  descriptor, ID reuse, alias rejection and late release in the guest.
 - [ ] Handle hardware cursor planes and preserve the latest direct frame
   across overlap without requiring a client-maintained fallback snapshot.
+- [x] Verify EGLImage sharing and framebuffer blit with Mesa software rendering
+  in the [standalone EGL probe](DISPLAY.md#egl-rendering-probe).
+- [x] Queue a producer wait on the consumer GL fence in a second shared
+  context. Verify source reuse and the preserved copy with llvmpipe.
+- [x] Select an exact DRM format and modifier from producer offers and EGL
+  display capabilities in the probe. [Mock queries](../tests/egl-formats.c)
+  cover preference order, incompatible offers and fallback.
+- [x] Build the optional server EGL import adapter and exercise shared contexts
+  with `--egl-check --software`. Verify import attributes with mock EGL calls.
+- [x] Compose 1:1 window snapshots through an opt-in [EGL compositor](DISPLAY.md#experimental-egl-window-composition).
+  Compare clipped layers with CPU output on llvmpipe and test two Unix
+  clients, alpha, private reads and disconnect using file-backed output.
+- [x] Add [Core 41](../protocol/draft-0.2.md#egl-window-presentation-core-41)
+  for synchronous straight-alpha ARGB8888 presentation in Rust and C.
+  Exercise the wire, texture sampling, snapshot and reuse contract on
+  llvmpipe with a test texture in place of DMA-BUF import.
+- [x] Cache packed EGL window buffers across repaints. Check upload counts
+  and output pixels on llvmpipe for moves, restacking, partial updates,
+  ID reuse, Core 41 test textures and cache overflow.
+- [x] Update cached EGL buffers by changed row spans. Verify byte counts,
+  overlapping edits, skipped baselines and edits after a Core 41 test
+  texture against the software compositor.
+- [x] Compose and read back damaged EGL regions together. Verify a single
+  pixel update on a 640×400 display and compare moved translucent windows
+  and fragmented edits with full CPU composition.
+- [x] Skip EGL composition behind opaque cached windows. Check pixel counts,
+  transparency changes and fragmented overlaps against CPU output.
+- [x] Restore occlusion when the last transparent pixel becomes opaque.
+  Verify that each single-pixel edit uploads four bytes.
+- [x] Run the [GBM client](../tests/egl-client.c) on a physical render node
+  and verify real EGL import, window composition and reuse.
+- [x] Run the probe on a render node with explicit DMA-BUF modifiers and
+  verify all pixels after reimport.
 - [ ] Import GPU-exported DMA-BUFs into a rendering device without a CPU
   copy. Negotiate supported formats and modifiers and retain the buffer
   until the device finishes reading it.
@@ -123,8 +183,11 @@ remain unverified. A checked item covers only its stated test.
   export, replacement, composition, VT pause and disconnect in the VM.
 - [x] Combine [acquire and release fences](../protocol/draft-0.2.md#combined-fences-core-36)
   in one submission through the Rust and C clients.
-- [ ] Run the combined VirtIO test with VGEM, then validate a GPU
-  workload waiting on the release and reusing storage on physical hardware.
+- [x] Run the combined VirtIO test with VGEM.
+- [x] Verify EGL native fence handoff through a DRM syncobj and queued
+  GPU reuse on Intel HD Graphics 405. Check pending and completed states.
+- [ ] Validate a physical KMS replacement OUT_FENCE with a GPU queue
+  waiting before reusing retired storage on an isolated output.
 - [ ] Validate EGL and Vulkan WSI separately with real clients.
 
 ### 4b. Outputs and presentation
@@ -156,7 +219,10 @@ Software output work can proceed independently of GPU import.
 - [x] Publish a [quick start](QUICKSTART.md) in the tree and generate API docs with Doxygen.
 - [x] Add a read-only [Linux CI workflow](../.github/workflows/linux.yml).
 - [x] Verify the [first hosted Ubuntu run](https://github.com/PRym4R/X12/actions/runs/51786611147).
-- [ ] Time a clean checkout through `make demo`.
+- [x] Time a clean checkout through `make demo`. At `6dc4335`, one run took
+  32.1 seconds on Void Linux x86-64 with Rust 1.99.0 and four available CPUs.
+  Timing includes the release build, C pixel check and Python snapshot.
+  The toolchain was already installed and cloning was excluded.
 - [x] Add [x12-info](../crates/client/src/bin/x12-info.rs) and a [contributor guide](../CONTRIBUTING.md).
 
 ## 0.2.0 goal: standalone Linux display server
@@ -204,8 +270,16 @@ This release number is independent of the existing 0.2 wire draft.
 - [x] Track per-row damage on standalone Present, resize, destroy and disconnect.
   Compare clipped and overlapping windows with full composition. Verify
   single-pixel changes across both KMS buffers in [kms.py](../tests/kms.py).
-- [ ] Extend incremental composition to window movement and decorated scenes.
-  Measure missed refreshes and CPU cost at native resolutions.
+- [x] Recompose exposed regions during window movement, including scaled
+  demo frames with title controls and borders.
+- [x] Repaint decorated client edits and resize previews incrementally.
+  Check cancellation, delayed decoration updates and committed resizes.
+- [x] Update minimized window thumbnails incrementally. Check edits underneath,
+  slot shifts on disconnect and restoration by mouse and keyboard.
+- [x] Measure [CPU frame preparation](PERFORMANCE.md#cpu-frame-preparation)
+  from 720p through 4K, including the 60 Hz frame budget in memory.
+- [ ] Measure missed refreshes and end-to-end CPU cost on physical outputs
+  at their native resolutions.
 - [x] Compare shared-memory and streamed rendering [pixel for pixel](../tests/shm.py) on Linux x86-64.
 - [ ] Repeat the two-console test on physical hardware.
 

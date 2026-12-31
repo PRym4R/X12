@@ -27,6 +27,8 @@ with tempfile.TemporaryDirectory() as tmp:
             assert result.returncode == 0, result.stderr
             fields = dict(line.split(": ", 1) for line in result.stdout.splitlines())
             assert fields["Protocol"] == "0.2" and fields["Sync"] == "OK"
+            assert fields["EGL linear ARGB8888 composition"] == "no"
+            assert fields["VirtIO retained scanout buffers"] == "no"
             assert fields["Display"] == "640x400"
             assert int(fields["Session"]) > 0
             assert fields["Maximum frame"] == "65536 bytes"

@@ -19,3 +19,16 @@ jobs:
       - run: sh tests/package-install.sh
       - run: sudo apt-get install -y libdrm-dev
       - run: cargo build --locked --offline -p x12-server --features kms
+      - run: cargo test --locked --offline -p x12-server --features kms -- prime::
+      - run: sudo apt-get install -y libegl-dev libgles-dev libgbm-dev libgl1-mesa-dri libegl-mesa0
+      - run: |
+          cc -Wall -Wextra -Werror tests/egl-formats.c crates/server/src/egl.c $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/egl-formats
+          target/egl-formats
+          cc -Wall -Wextra -Werror tests/egl-import.c crates/server/src/egl.c $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/egl-import
+          timeout 30 target/egl-import --software
+      - run: cargo build --locked --offline -p x12-server --features egl,kms
+      - run: timeout 30 target/debug/x12-server --egl-check --software
+      - run: |
+          cargo build --locked --offline -p x12-client
+          cc -Wall -Wextra -Werror -Iinclude tests/egl-client.c target/debug/libx12.a $(pkg-config --cflags --libs gbm) -lpthread -ldl -lm -o target/egl-client
+          X12_EGL_TEST_CLIENT="$PWD/target/egl-client" LIBGL_ALWAYS_SOFTWARE=1 cargo test --locked --offline -p x12-server --features egl,kms -- compositor::

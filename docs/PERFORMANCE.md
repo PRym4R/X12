@@ -123,6 +123,61 @@ is two frames old. The first flip after a full redraw can still require
 another full copy. These counts exclude image snapshot copies, composition,
 driver traffic and wire bytes. They do not measure physical refresh rate.
 
+## CPU frame preparation
+
+Run the [in-memory benchmark](../crates/server/src/render_bench.rs) on Linux x86-64.
+
+```sh
+X12_RENDER_BENCH=1 cargo test --release --offline --locked -p x12-server render_cost -- --ignored --nocapture
+```
+
+Without the variable the ignored test checks 640×400 only. Two consecutive
+release runs used Rust 1.99.0 on a host reporting Intel Pentium N3710.
+Each case warms up for 10 frames and measures 100 consecutive frames.
+The scene has an opaque background and a translucent 320×200 window.
+Pixel toggles one source pixel through PresentDamage. Move alternates
+eight pixels right and left. FullMove repeats the same motion with a
+full desktop composition and full buffer copies.
+
+Timing covers the display operation, CPU composition, XRGB8888 staging
+and repair of alternating pages in RAM. Each page is checked against
+full composition at the beginning and end outside the timed region.
+The benchmark excludes IPC, cursor, decorations, driver I/O and vsync.
+Thread CPU time includes clock sampling overhead, significant for Pixel.
+
+The baseline below predates in-place composition. Pairs show run 1 / run 2 in milliseconds. CPU is mean thread time per
+frame. Wall times use nearest-rank percentiles. The last column counts
+frames exceeding 1/60 second across both runs.
+
+| Size | Work | CPU | Wall p50 | Wall p95 | Over budget / 200 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1280x720 | Pixel | 0.0049 / 0.0046 | 0.0033 / 0.0032 | 0.0033 / 0.0033 | 0 |
+| 1280x720 | Move | 3.23 / 3.22 | 3.25 / 3.25 | 3.61 / 3.58 | 0 |
+| 1280x720 | FullMove | 9.30 / 9.25 | 9.45 / 9.48 | 12.01 / 12.24 | 0 |
+| 1920x1080 | Pixel | 0.0055 / 0.0053 | 0.0040 / 0.0039 | 0.0041 / 0.0040 | 0 |
+| 1920x1080 | Move | 3.21 / 3.22 | 3.27 / 3.25 | 3.54 / 3.64 | 0 |
+| 1920x1080 | FullMove | 20.04 / 20.79 | 20.49 / 21.19 | 23.71 / 26.02 | 200 |
+| 2560x1440 | Pixel | 0.0063 / 0.0063 | 0.0046 / 0.0047 | 0.0048 / 0.0048 | 0 |
+| 2560x1440 | Move | 3.22 / 3.22 | 3.27 / 3.25 | 3.58 / 3.65 | 0 |
+| 2560x1440 | FullMove | 34.37 / 34.40 | 34.62 / 34.77 | 39.69 / 40.31 | 200 |
+| 3840x2160 | Pixel | 0.0079 / 0.0079 | 0.0063 / 0.0062 | 0.0064 / 0.0063 | 0 |
+| 3840x2160 | Move | 3.27 / 3.27 | 3.28 / 3.29 | 3.66 / 3.71 | 0 |
+| 3840x2160 | FullMove | 118.30 / 118.76 | 120.60 / 122.16 | 129.69 / 127.87 | 200 |
+
+At 60 moves per second the measured Move cost would use about 19–20%
+of one CPU core (mean CPU milliseconds × 60 / 1000). The window size
+and movement distance stay fixed across resolutions. Larger edits may
+cost more. Actual missed refreshes require timestamped display events.
+
+### In-place CPU refresh
+
+Two repeat runs of FullMove with packed XRGB8888 output used the existing
+scene allocation and copied the opaque base layer directly. Median 4K
+frame time fell from 120.60 / 122.16 ms to 50.31 / 50.87 ms. All 200
+4K frames exceeded 1/60 second. At 1080p the medians were 13.73 / 13.53 ms
+and 16 of 200 frames exceeded that budget. These measurements cover RAM
+output only. Memory bandwidth and energy consumption remain unmeasured.
+
 ## Local RGB upload benchmark
 
 Run `sh tests/bench_rgb.sh` on Linux x86-64. Release build, headless Unix

@@ -120,6 +120,14 @@ The client checks presentation before retirement, active cookie rejection
 and two dropped frames while tty2 is active. It waits for each release
 before reusing the cookie.
 
+Run `python3 tests/prime-wire.py --disposable-vm --retained` separately
+to check [registered scanout buffers](../protocol/draft-0.2.md#retained-virtio-scanout-core-38-through-40).
+The C client registers a VirtIO DMA-BUF, closes the original descriptor
+and presents the same ID again after replacement. The test also forgets
+an active ID and checks that registering the same storage again cannot
+bypass the release requirement. This saves descriptor transfers on repeat
+submissions. KMS still imports the buffer for each flip.
+
 Add `--capture` to hold each frame for three seconds for host screenshots.
 The test opens a second application, checks automatic composition and
 return to direct scanout, then switches to tty2 and back. It checks
@@ -131,8 +139,8 @@ To exercise [explicit acquire fences](../protocol/draft-0.2.md#explicit-acquire-
 load the vgem module in the disposable VM. The test expects VirtIO on
 card0 and VGEM on card1. It uses a real Linux sync_file with a test-controlled
 signal to check timeout, continued service to a second client and a delayed flip.
-The test frames are CPU-drawn in QEMU. Physical GPU rendering, synchronization
-under hardware load and end-to-end zero-copy remain unverified.
+The test frames are CPU-drawn in QEMU. Synchronization under hardware load and end-to-end zero-copy remain
+unverified. See the separate [Intel EGL results](#physical-egl-validation).
 
 ```sh
 modprobe vgem
@@ -143,7 +151,7 @@ Run `python3 tests/prime-wire.py --disposable-vm --release` separately
 to check [release fences](../protocol/draft-0.2.md#drm-release-fence-core-35)
 on a VirtIO device supporting atomic KMS and DRM syncobj. The client waits
 on the kernel object before reading the X12 event and verifies the exported
-sync_file. The VM test uses CPU waits. GPU queue waits remain untested.
+sync_file. The VM test uses CPU waits. GPU waits on a physical KMS release remain untested.
 
 With both VGEM and atomic VirtIO available in the same disposable VM,
 run `python3 tests/prime-wire.py --disposable-vm --combined` to exercise
@@ -178,7 +186,14 @@ a pending request needs confirmation of a physical flip.
 
 Initial scanout, VT return, window policy changes and decorated scenes can
 still require a full redraw. Present still copies the image and the wire
-format is unchanged. The bundled QEMU demo keeps its scaled rendering path.
+format is unchanged. When a demo window moves, the server redraws its old
+and new positions, including controls and the focused border. It scales
+those regions using the same samples as a full frame. Client edits and
+resize previews also use partial updates. The server tracks the last
+painted decoration rectangles so cancellation removes outlines beyond
+the window. The demo retains the last painted thumbnails and repaints
+changed, moved or vacated slots. Updates beneath a thumbnail blend the
+window layers first and then copy the overlapping part of the thumbnail.
 See [measurement scope](PERFORMANCE.md#standalone-scanout-writes).
 
 ## Standalone framebuffer preview
@@ -346,3 +361,258 @@ The fixture creates temporary input nodes, hands the server a controlling
 VT and runs it as UID 61012 with the video group. It tests normal return,
 replacement by another keyboard and revoked read permission. It requires
 the debug build and writes to the guest display.
+
+## VirtIO validation results
+
+At revision `6dc4335`, both `--combined` and `--async` passed in a disposable
+x86-64 guest running Void Linux kernel 6.18.66_1 under QEMU 11.2.0 (TCG).
+The guest used `virtio-gpu-pci` on card0 and VGEM on card1 at 800x600.
+The combined run verified acquire timeout, continued service to a second
+client, retry and release. The asynchronous run verified replacement,
+overlap, VT pause, two dropped submissions with the same cookie and
+recovery after switching back.
+
+The debug build failed the combined timeout check under wall-clock TCG.
+For the passing run, build both Rust packages above with `--release`, link
+the C client with `-O2` and `target/release/libx12.a`, and stage the release
+server at the harness path `target/debug/x12-server` inside the guest.
+Use QEMU's `-icount shift=2,sleep=off` for instruction-based guest time.
+The harness timeouts and assertions were unchanged. These checks cover
+kernel event ordering with CPU-drawn buffers. Physical GPU queue waits
+and real-time performance remain unverified.
+
+## EGL rendering probe
+
+The optional `egl` feature builds the [import adapter](../crates/server/src/egl.c)
+into the server. It requires libdrm, EGL, GLES 3 and GBM development files.
+The diagnostic runs once before creating any sessions. It uses only its own
+textures and exposes no client import capability. Default builds need none
+of these libraries.
+
+```sh
+cargo build --locked --offline -p x12-server --features egl
+timeout 30 target/debug/x12-server --egl-check --software
+```
+
+On a machine with a GBM render node, substitute `/dev/dri/renderD128` for
+`--software` to exercise the import adapter. Check the reported renderer
+when recording results. A software run verifies context sharing and reuse
+but skips the DMA-BUF path.
+
+The [standalone probe](../tests/egl-import.c) draws an asymmetric red and
+green pattern in OpenGL ES 3, shares the source through an EGLImage, then
+blits it into a separate framebuffer. It checks all 4,096 destination
+pixels after rendering completes. The software run exercises EGLImage
+sharing without exporting a file descriptor.
+
+```sh
+mkdir -p target
+cc -Wall -Wextra -Werror tests/egl-import.c crates/server/src/egl.c \
+    $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/egl-import
+timeout 30 target/egl-import --software
+```
+
+For the DMA-BUF test, run `target/egl-import /dev/dri/renderD128` with an
+accessible GBM render node. This path requires Mesa EGL image export,
+explicit modifier import and a single-plane ARGB8888 or ABGR8888 texture.
+It checks the exported modifier against the display's list, excludes
+external-only textures, then imports the descriptor into a new EGLImage.
+Unsupported configurations fail the probe. There is no software retry.
+
+Both paths use two OpenGL ES contexts in one share group. The producer
+finishes the initial draw before export. The consumer blits the image,
+inserts a GL fence and flushes its commands. The producer queues a
+`glWaitSync` on that fence before clearing the source to blue. The probe
+reads back a blue source pixel and checks the fence status before releasing
+the imported texture, image and descriptor. It then checks that the copy
+still contains the original pattern.
+
+This exercises GL command ordering within one process. A driver may
+complete the blit before the wait. The probe bypasses X12 and cannot
+establish whether a physical GPU waited on a KMS release fence, whether
+the driver made internal copies or whether two processes can share storage.
+
+### Format selection
+
+The [EGL selector](../crates/server/src/egl_formats.h) takes producer offers
+in preference order. Each offer specifies a DRM fourcc, a 64-bit modifier
+and a plane count. The selector queries the display for formats, then checks
+modifiers separately for each eligible format. It accepts explicit linear
+layout (zero) only when listed. It rejects implicit layout, external-only
+textures and multi-plane offers. The first compatible producer offer wins
+regardless of driver enumeration order.
+
+The selector returns no match on query errors or lists above 256 entries.
+A caller can then choose another transport. The hardware probe offers only
+the actual exported texture and fails on mismatch before creating the
+imported EGLImage. Import and framebuffer completeness still require separate
+checks. This selection is local to EGL and assigns no X12 wire fields.
+
+The deterministic tests replace EGL queries and capture the import attributes,
+including both modifier words. They run without a display or GPU.
+
+```sh
+mkdir -p target
+cc -Wall -Wextra -Werror tests/egl-formats.c crates/server/src/egl.c $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/egl-formats
+target/egl-formats
+```
+
+## Experimental EGL window composition
+
+On Linux x86-64, build the server with `--features egl,kms` for KMS or
+`--features egl` for fbdev. Set `X12_EGL_COMPOSE=/dev/dri/renderD128`
+on the standalone server to use a GBM render node. For Mesa software
+testing set `X12_EGL_COMPOSE=surfaceless` and `LIBGL_ALWAYS_SOFTWARE=1`.
+The server logs the selected GL renderer. Leave the variable unset for
+the usual CPU compositor. This option does not affect headless sessions,
+the bundled demo or private client readback.
+
+The display thread captures immutable window snapshots and pending
+presentation records under the same lock, then releases the lock before
+submitting GLES 3.1 compute work. The shader clips each window to the
+output and blends back to front with the CPU compositor's integer rounding.
+The renderer groups matching spans on consecutive rows into rectangles.
+It composites only the affected regions and reads them back together
+for the normal output and cursor path. Moving a window exposes both its
+old and new positions. More than 64 rectangles or a pending Core 41
+import use one bounding rectangle. Imported textures still need a full
+source copy for later private readback. A forced refresh covers the
+whole screen. Client DMA-BUF import is off by default.
+
+The renderer caches packed window pixels in shader storage buffers, up
+to 64 windows and 64 MiB per display. This budget excludes the output
+and shared scratch buffers. A window outside the budget uses scratch
+storage. Moving or restacking a window reuses its cached pixels. Closed
+windows lose their entries on the next draw. Switching to CPU composition
+clears the cache.
+
+For each damaged region, EGL skips parts of a layer covered by known
+opaque cached windows. It checks up to 16 layers above and keeps up to
+16 visible rectangles per intersection. More complex overlaps may draw
+extra pixels. For opaque windows the renderer checks only updated spans
+for transparency. Otherwise it remembers one transparent pixel and scans
+the CPU snapshot again if that pixel becomes opaque. This restores
+occlusion without a full upload. Hidden windows still receive cache updates. A pending
+import always runs in full and cannot hide other layers during that draw.
+
+For a cached window, Present and PresentDamage trim unchanged edges from
+each affected source row. Overlapping or adjacent spans merge across
+submissions before the next draw. The renderer uses `glBufferSubData` for
+those spans only if the cached pixels match the recorded baseline. A
+missing or skipped baseline, a resize or more than 256 pending spans
+can trigger a full window upload. A new Core 41 import replaces the
+whole source. Later edits can update the resulting cache entry.
+
+In the llvmpipe regression test, a one-pixel edit to a 33 × 21 window
+uploaded 4 bytes of window data instead of 2,772. This counter excludes
+the output buffer, scene composition and readback. It does not measure
+physical GPU bus traffic or frame time.
+
+Output scaling, mismatched backing sizes, window controls, hidden windows
+and overlays use CPU composition. Initialization failure leaves the CPU
+renderer active. A draw failure replays the same snapshots on the CPU
+and disables EGL composition for the rest of the process.
+
+To test without a display device, run the following command with Mesa
+and Python 3 installed. The [socket test](../tests/egl-compose.py) uses
+a temporary file as the framebuffer. It checks all 256 alpha values
+across two client windows, private readback and restoration on disconnect.
+
+```sh
+LIBGL_ALWAYS_SOFTWARE=1 cargo test --locked --offline -p x12-server --features egl -- compositor::
+```
+
+### Client DMA-BUF composition
+
+[Core 41](../protocol/draft-0.2.md#egl-window-presentation-core-41) is
+experimental. Use trusted local clients with a dedicated test display.
+Build the server with `egl` and the desired output backend. Set both
+`X12_EGL_COMPOSE=/dev/dri/renderD128` and `X12_EGL_IMPORT=linear` on the
+standalone server. Leave `X12_PRIME` unset. Choose the appropriate render
+node for the machine. Check the EGL linear ARGB8888 capability in `x12-info`
+before trying the client.
+
+The initial draw samples the DMA-BUF through a 2D texture. It skips CPU
+mapping and upload of the client buffer. The shader also writes the full
+source into a server-owned buffer. When it fits in the cache, subsequent
+draws reuse this buffer after the client texture is released. The server
+still reads the snapshot back for private reads and fallback, and reads
+the composed scene for output.
+This synchronous path has no end-to-end zero-copy or speed guarantee.
+
+Build and run the [GBM client](../tests/egl-client.c) against a running
+server, replacing the sample socket and render node paths as necessary.
+
+```sh
+cargo build --locked --offline -p x12-client
+cc -Wall -Wextra -Werror -Iinclude tests/egl-client.c target/debug/libx12.a \
+    $(pkg-config --cflags --libs gbm) -lpthread -ldl -lm -o target/egl-client
+target/egl-client /path/to/display.sock /dev/dri/renderD128
+```
+
+The client fills a linear GBM allocation on the CPU and checks private
+readback after closing the descriptor and destroying the allocation.
+For CI, the Rust test binary
+alone accepts a sealed memfd and builds a GL texture from it. This tests
+the protocol and compositor independently of DMA-BUF driver support.
+
+```sh
+X12_EGL_TEST_CLIENT="$PWD/target/egl-client" LIBGL_ALWAYS_SOFTWARE=1 \
+    cargo test --locked --offline -p x12-server --features egl -- compositor::
+```
+
+
+### Physical EGL validation
+
+After building the C client above, run the two-client test with an
+accessible render node. The test creates its own Unix socket and writes
+640×400 output to a temporary file without taking over a monitor.
+
+```sh
+X12_EGL_TEST_NODE=/dev/dri/renderD128 X12_EGL_TEST_CLIENT="$PWD/target/egl-client" \
+    cargo test --locked --offline -p x12-server --features egl,kms egl_socket_output -- --nocapture
+```
+
+Mesa Intel HD Graphics 405 (BSW), i915, PCI 8086:22b1 passed on renderD128.
+The physical path disables the memfd fixture. The C client maps a linear
+ARGB8888 DMA-BUF with synchronized CPU writes because the GBM transfer
+mapping failed on this driver. It submits two patterns in the same
+allocation, verifies all 63×17 output pixels each time, exposes the lower
+window through a transparent column, then checks private readback after
+destroying the allocation. The parent verifies restoration on disconnect.
+
+The separate [EGL probe](#egl-rendering-probe) passed on the same device
+with fourcc 0x34324241, modifier 0x100000000000002, stride 256 and offset
+zero. All 4096 pixels survived reimport, fenced blit and source reuse.
+The probe uses a GL fence. KMS release fences, physical presentation timing
+and end-to-end zero-copy require separate tests.
+
+### Native GPU fence handoff
+
+Build the [standalone probe](#egl-rendering-probe) and run the following
+command on an accessible render node.
+
+```sh
+timeout 30 target/egl-import --native-fence /dev/dri/renderD128
+```
+
+The consumer exports an EGL native fence after reading the DMA-BUF.
+A second DRM file owns a binary syncobj. The consumer imports the
+sync_file into that object through a shared handle. The producer exports
+the sync_file again, queues eglWaitSyncKHR, reuses the source and checks
+the signaled fence and the original copy. Both contexts run in one process.
+
+On Mesa Intel HD Graphics 405 (i915, PCI 8086:22b1) a single small blit
+finished before the initial poll. With eight extra 2048×2048 blits, the
+zero-time poll immediately before the wait reported pending in three of
+three runs. All 4096 copied pixels matched in every run. A pending poll
+cannot establish how long the GPU waited or rule out completion between
+the poll and the wait. This is a correctness check, not a latency benchmark.
+
+The single active eDP output belonged to an X11 session. The card
+advertised OUT_FENCE_PTR and syncobj support, but the probing file
+was not DRM master. No physical page flip was attempted. The existing
+X12 direct presentation path also restricts exporters to VirtIO.
+Physical acceptance still requires a dedicated KMS session or leased
+output, a supported scanout buffer and a replacement commit whose
+OUT_FENCE retires the old buffer before GPU reuse.

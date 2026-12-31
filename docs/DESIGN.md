@@ -34,6 +34,7 @@ Disconnect destroys session resources. Reconnection starts a new session.
 | Path | Storage lifetime |
 | --- | --- |
 | Software upload | The server copies pixels into the mutable image. |
+| [EGL presentation](../protocol/draft-0.2.md#egl-window-presentation-core-41) | The shader samples a linear ARGB8888 DMA-BUF and saves a window snapshot. The reply permits reuse. |
 | System-heap DMA-BUF | A synchronous CPU snapshot reads one linear plane. |
 | Asynchronous snapshot presentation | Buffer release and presentation outcome are separate [notifications](../protocol/presentation.md). |
 | VirtIO direct scanout | The display retains the buffer until replacement or retirement. The producer must wait for release. |

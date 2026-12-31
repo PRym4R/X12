@@ -10,3 +10,4 @@ x12-wire = { path = "../wire" }
 
 [features]
 kms = []
+egl = []

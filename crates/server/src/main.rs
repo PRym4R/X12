@@ -282,14 +282,48 @@ fn execute(
     }
 }
 
+#[cfg(feature = "egl")]
+fn egl_check(args: &[std::ffi::OsString]) -> io::Result<()> {
+    use std::ffi::{c_char, CString};
+    extern "C" {
+        fn x12_egl_check(node: *const c_char) -> i32;
+    }
+    let usage =
+        || io::Error::other("usage: x12-server --egl-check --software | /dev/dri/renderD128");
+    let [arg] = args else { return Err(usage()) };
+    let node = if arg == "--software" {
+        None
+    } else {
+        let path = arg.to_str().ok_or_else(usage)?;
+        let index = path.strip_prefix("/dev/dri/renderD").ok_or_else(usage)?;
+        if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(usage());
+        }
+        Some(CString::new(path)?)
+    };
+    // Single-shot process before any worker threads. The C call borrows
+    // the NUL-terminated path only for this check. NULL selects software.
+    let ptr = node.as_ref().map_or(std::ptr::null(), |s| s.as_ptr());
+    if unsafe { x12_egl_check(ptr) } != 0 {
+        return Err(io::Error::other("EGL check failed"));
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.first().is_some_and(|a| a == "--egl-check") {
+        #[cfg(feature = "egl")]
+        return egl_check(&args[1..]);
+        #[cfg(not(feature = "egl"))]
+        return Err(io::Error::other("EGL check requires --features egl"));
+    }
     let start = Instant::now();
     let display = Shared::default();
     display
         .lock()
         .unwrap()
         .configure_output(display::Size::default())?;
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     if args.first().is_some_and(|a| a == "--kms") {
         if !(args.len() == 6
@@ -439,17 +473,24 @@ fn serve_transport(
     let mut negotiated = None;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let mut slot = None;
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    let mut retained = prime::Retained::default();
     let shm = 0;
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let shm = if socket.is_some() {
         let mut local = x12_wire::CAP_SHM_RGB | x12_wire::CAP_REUSE_RGB;
         local |= dma::capability();
+        #[cfg(feature = "egl")]
+        if session.display.lock().unwrap().egl_import {
+            local |= x12_wire::CAP_EGL_PRESENT;
+        }
         #[cfg(feature = "kms")]
         if kms && session.display.lock().unwrap().prime.is_some() {
             local |= x12_wire::CAP_PRIME
                 | x12_wire::CAP_PRIME_RELEASE
                 | x12_wire::CAP_PRIME_ACQUIRE
-                | x12_wire::CAP_PRIME_ASYNC;
+                | x12_wire::CAP_PRIME_ASYNC
+                | x12_wire::CAP_PRIME_RETAINED;
             if session.display.lock().unwrap().prime_syncobj {
                 local |= x12_wire::CAP_PRIME_SYNCOBJ | x12_wire::CAP_PRIME_FENCED;
             }
@@ -492,6 +533,8 @@ fn serve_transport(
                         | x12_wire::BIND_RGB
                         | x12_wire::BIND32
                         | x12_wire::IMPORT_DMA
+                        | x12_wire::EGL_PRESENT
+                        | x12_wire::PRIME_REGISTER
                         | x12_wire::PRIME_FLIP
                         | x12_wire::PRIME_ASYNC
                         | x12_wire::PRIME_TRACKED
@@ -574,12 +617,33 @@ fn serve_transport(
             Err(1)
         } else {
             match (negotiated, f.minor) {
+                #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+                (Some(bits), x12_wire::EGL_PRESENT) if bits & x12_wire::CAP_EGL_PRESENT != 0 => {
+                    display::compositor::submit(&session, port.as_ref(), &f.data, file)?
+                }
+                (_, x12_wire::EGL_PRESENT) => Err(1),
                 #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
                 (Some(bits), op)
                     if x12_wire::prime_caps(op)
                         .is_some_and(|required| bits & required == required) =>
                 {
-                    prime::submit(&session, port.as_ref(), &f, file, fence, extra)?
+                    match op {
+                        x12_wire::PRIME_REGISTER | x12_wire::PRIME_FORGET => {
+                            retained.update(&session, &f, file)
+                        }
+                        x12_wire::PRIME_PRESENT => match retained.resolve(&f) {
+                            Ok((tracked, buffer)) => prime::submit(
+                                &session,
+                                port.as_ref(),
+                                &tracked,
+                                Some(buffer),
+                                None,
+                                None,
+                            )?,
+                            Err(code) => Err(code),
+                        },
+                        _ => prime::submit(&session, port.as_ref(), &f, file, fence, extra)?,
+                    }
                 }
                 (_, op) if x12_wire::prime_caps(op).is_some() => Err(1),
                 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

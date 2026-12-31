@@ -99,6 +99,22 @@ int x12_prime_acquire(X12 *, uint32_t window, int fd, uint32_t width,
                       uint32_t height, uint32_t pitch, uint32_t cookie, int acquire_fd);
 enum { X12_PRIME_REPLACED=1, X12_PRIME_COMPOSED=2, X12_PRIME_PAUSED=3,
        X12_PRIME_DISCARDED=4 };
+enum { X12_CAP_EGL_PRESENT=16777216 };
+/** Present one completed, linear, straight-alpha ARGB8888 DMA-BUF plane
+ * at offset zero to an existing 1:1 window with a prior snapshot. Borrow
+ * fd until return. Success permits reuse and does not imply scanout.
+ * Abandon the buffer on transport failure. */
+int x12_egl_present(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height, uint32_t pitch);
+enum { X12_CAP_PRIME_RETAINED=8388608 };
+/** Require PRIME, PRIME_RELEASE and PRIME_RETAINED. Register a nonzero
+ * session-local ID for a native-size linear VirtIO XRGB8888 DMA-BUF.
+ * Borrows fd. Registration alone does not submit the buffer. */
+int x12_prime_register(X12 *, uint32_t id, int fd, uint32_t width, uint32_t height, uint32_t pitch);
+/** Submit completed pixels with a unique nonzero cookie. Wait for
+ * X12_PRIME_RELEASE before rewriting storage, even after forgetting its ID. */
+int x12_prime_present(X12 *, uint32_t window, uint32_t id, uint32_t cookie);
+/** Remove the registration only. Does not end scanout or release storage. */
+int x12_prime_forget(X12 *, uint32_t id);
 enum { X12_CAP_PRIME_ASYNC=4194304, X12_PRIME_DONE=19,
        X12_PRIME_PRESENTED=1, X12_PRIME_DROPPED=2 };
 /** Require PRIME, PRIME_RELEASE and PRIME_ASYNC. Borrow a completed DMA-BUF.

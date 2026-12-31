@@ -1,4 +1,6 @@
 use super::Image;
+#[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+pub(crate) mod compositor;
 mod controls;
 mod damage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -61,6 +63,8 @@ struct Window {
     pending: Option<(u32, u32)>,
     layout_wait: Option<std::time::Instant>,
     frame: Option<std::sync::Arc<Vec<u32>>>,
+    #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+    changes: Option<compositor::Changes>,
     buffer: (u32, u32),
     ratio: (u32, u32),
 }
@@ -70,6 +74,10 @@ pub struct Display {
     clipboard: Option<(u32, Vec<u8>)>,
     pub(crate) output: Option<(Size, u32, u32)>,
     pub(crate) kms_feedback: bool,
+    #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) egl_import: bool,
+    #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) egl_pending: Option<compositor::Import>,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) prime: Option<std::sync::mpsc::SyncSender<super::prime::Request>>,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
@@ -359,6 +367,8 @@ impl Display {
             pending: None,
             layout_wait: None,
             frame: None,
+            #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+            changes: None,
             buffer: (w, h),
             ratio: (1, 1),
         });
@@ -485,10 +495,30 @@ impl Display {
                         let pixels = std::sync::Arc::make_mut(win.frame.as_mut().unwrap());
                         for row in y..bottom {
                             let range = (row * im.w + x) as usize..(row * im.w + right) as usize;
+                            #[cfg(all(
+                                feature = "egl",
+                                target_os = "linux",
+                                target_arch = "x86_64"
+                            ))]
+                            compositor::record_row(
+                                &mut win.changes,
+                                range.clone(),
+                                pixels,
+                                &im.pixels,
+                            );
                             pixels[range.clone()].copy_from_slice(&im.pixels[range]);
                         }
                     }
                 } else {
+                    #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+                    if resize
+                        || old_buffer != logical
+                        || (im.w, im.h) != logical
+                        || op == x12_wire::PRESENT_DAMAGE
+                        || self.damage.is_none()
+                    {
+                        win.changes = None;
+                    }
                     if let Some(d) = &mut self.damage {
                         if (im.w, im.h) != logical || op == x12_wire::PRESENT_DAMAGE {
                             d.region(win, [0, 0, im.w, im.h]);
@@ -604,6 +634,10 @@ impl Display {
     }
 
     pub fn disconnect(&mut self, owner: u32) {
+        #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
+        if self.egl_pending.as_ref().is_some_and(|p| p.owner == owner) {
+            self.egl_pending = None;
+        }
         if matches!(&self.clipboard, Some((id, _)) if *id == owner) {
             self.clipboard = None;
         }
@@ -631,12 +665,56 @@ impl Display {
         physical: bool,
     ) -> Vec<u32> {
         let mut out = vec![0; (w * h) as usize];
+        self.compose_layers(&self.stack, viewer, [x, y, w, h], physical, &mut out);
+        out
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn compose_full_into(&self, out: &mut [u32]) {
+        let Size {
+            width: w,
+            height: h,
+        } = self.native();
+        assert_eq!(out.len(), (w * h) as usize);
+        // A full-size opaque base replaces every previous pixel. Check the
+        // transparency bytes in bulk before skipping the clear and blend.
+        let mut layers = self.stack.as_slice();
+        let base = layers
+            .first()
+            .filter(|win| {
+                !win.chrome.hidden
+                    && !win.controls()
+                    && win.x == 0
+                    && win.y == 0
+                    && (win.w, win.h) == (w, h)
+                    && win.buffer == (w, h)
+                    && self.output.is_none_or(|(_, n, d)| n == d)
+            })
+            .and_then(|win| win.frame.as_deref())
+            .filter(|pixels| pixels.iter().fold(0u32, |a, b| a | b) >> 24 == 0);
+        if let Some(pixels) = base {
+            out.copy_from_slice(pixels);
+            layers = &layers[1..];
+        } else {
+            out.fill(0);
+        }
+        self.compose_layers(layers, None, [0, 0, w, h], true, out);
+    }
+
+    fn compose_layers(
+        &self,
+        layers: &[Window],
+        viewer: Option<u32>,
+        [x, y, w, h]: [u32; 4],
+        physical: bool,
+        out: &mut [u32],
+    ) {
         let scale = self
             .output
             .filter(|&(_, n, d)| physical && n != d)
             .map(|(_, n, d)| x12_wire::scale::Scale::new(n, d).unwrap());
         let edge = |v: i32| scale.map_or(v, |s| s.physical_edge(i64::from(v)).unwrap() as i32);
-        for win in &self.stack {
+        for win in layers {
             if win.chrome.hidden {
                 continue;
             }
@@ -690,7 +768,6 @@ impl Display {
                 }
             }
         }
-        out
     }
 }
 
