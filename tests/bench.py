@@ -92,9 +92,17 @@ def run(path):
         ready()
 
 
+# The SSH controller uses a pipe for its ready/response protocol.
+root = Path(__file__).resolve().parents[1]
+if sys.stdin.isatty():
+    sys.exit(f"This is the SSH benchmark. For the display test run: python3 {root}/tools/bench.py")
+binary = root / "target/release/x12-server"
+if not binary.is_file() or not os.access(binary, os.X_OK):
+    sys.exit(f"Missing executable {binary}. Build the release server first.")
+
 with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
     directory = Path(tmp) / "bench"
-    server = subprocess.Popen(["target/release/x12-server", "--listen", directory],
+    server = subprocess.Popen([binary, "--listen", directory],
                               stderr=subprocess.PIPE, text=True)
     try:
         assert server.stderr.readline().strip() == "Ready"

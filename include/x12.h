@@ -127,7 +127,7 @@ int x12_prime_async(X12 *, uint32_t window, int fd, uint32_t width,
  * Drain events even if another window has obscured the fullscreen window. */
 int x12_prime_tracked(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height,
                       uint32_t pitch, uint32_t cookie);
-/** Experimental fullscreen VirtIO scanout. Present a software fallback first.
+/** Experimental fullscreen VirtIO or opt-in i915 scanout. Present an initial frame first.
  * Borrow fd for this call. Keep storage immutable until the NEXT successful
  * replacement or end. A failed call does not authorize reuse. */
 int x12_prime_flip(X12 *, uint32_t window, int fd, uint32_t width, uint32_t height, uint32_t pitch);

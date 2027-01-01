@@ -1,8 +1,9 @@
-//! Opt-in VirtIO scanout. Only the display thread owns DRM.
+//! Opt-in direct scanout. Only the display thread owns DRM.
 use super::{InputPort, Session};
 use std::{fs::File, io, os::fd::AsRawFd, sync::mpsc, time::Duration};
 
 pub(crate) struct Request {
+    size: (u32, u32),
     pub owner: u32,
     pub window: u32,
     pub cookie: u32,
@@ -74,9 +75,11 @@ pub(super) fn dispatch(
     flip: impl FnOnce(&File, u32, Option<&File>) -> io::Result<Result<(), u32>>,
 ) -> io::Result<()> {
     let ready = || {
+        let d = display.lock().unwrap();
+        let size = d.native();
         if !vt_active {
             Err(3u32)
-        } else if !display.lock().unwrap().prime_target(job.owner, job.window) {
+        } else if job.size != (size.width, size.height) || !d.prime_target(job.owner, job.window) {
             Err(4)
         } else {
             Ok(())
@@ -177,7 +180,7 @@ impl Retained {
         if word(12) != x12_wire::XRGB8888 || word(20) != 0 || word(24) != 0 {
             return Err(1);
         }
-        check(&file, width, height, pitch)?;
+        check(&file, width, height, pitch, false)?;
         let bytes = file.metadata().map_err(|_| 2u32)?.len();
         let used: u64 = self.0.values().map(|b| b.bytes).sum();
         if self.0.len() >= 4 || bytes > 64 * 1024 * 1024 - used {
@@ -233,7 +236,7 @@ impl Retained {
     }
 }
 
-fn check(file: &File, w: u32, h: u32, pitch: u32) -> Result<(), u32> {
+pub(crate) fn check(file: &File, w: u32, h: u32, pitch: u32, i915: bool) -> Result<(), u32> {
     use std::os::unix::fs::MetadataExt;
     let meta = file.metadata().map_err(|_| 2u32)?;
     if pitch % 4 != 0
@@ -247,8 +250,13 @@ fn check(file: &File, w: u32, h: u32, pitch: u32) -> Result<(), u32> {
     let fd = file.as_raw_fd();
     let name = std::fs::read_link(format!("/proc/self/fd/{fd}")).map_err(|_| 1u32)?;
     let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).map_err(|_| 1u32)?;
+    let exporter = if i915 {
+        "exp_name:\ti915"
+    } else {
+        "exp_name:\tvirtio_gpu"
+    };
     if !name.as_os_str().as_encoded_bytes().starts_with(b"/dmabuf:")
-        || !info.lines().any(|s| s == "exp_name:\tvirtio_gpu")
+        || !info.lines().any(|s| s == exporter)
     {
         return Err(1);
     }
@@ -377,7 +385,7 @@ pub fn submit(
     } else {
         0
     };
-    let (tx, size) = {
+    let (tx, size, i915) = {
         let display = session.display.lock().unwrap();
         let Some(tx) = display.prime.clone() else {
             return Ok(Err(1));
@@ -385,7 +393,10 @@ pub fn submit(
         if !display.prime_target(session.id, window) {
             return Ok(Err(4));
         }
-        (tx, display.native())
+        if display.prime_i915 && !matches!(op, x12_wire::PRIME_FLIP | x12_wire::PRIME_END) {
+            return Ok(Err(1));
+        }
+        (tx, display.native(), display.prime_i915)
     };
     let buffer = if let Some(file) = file {
         if (word(4), word(8)) != (size.width, size.height) {
@@ -395,7 +406,7 @@ pub fn submit(
             return Ok(Err(1));
         }
         let pitch = word(16);
-        if let Err(e) = check(&file, size.width, size.height, pitch) {
+        if let Err(e) = check(&file, size.width, size.height, pitch, i915) {
             return Ok(Err(e));
         }
         Some((file, pitch))
@@ -410,6 +421,7 @@ pub fn submit(
     let (done, reply) = mpsc::channel();
     if tx
         .try_send(Request {
+            size: (size.width, size.height),
             owner: session.id,
             window,
             cookie,
@@ -545,6 +557,7 @@ mod tests {
         let (done, rx) = mpsc::channel();
         (
             Request {
+                size: (1, 1),
                 owner: 7,
                 window: 1,
                 cookie,

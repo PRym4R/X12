@@ -14,6 +14,164 @@ From the host, run `node tests/bench.mjs /absolute/guest/project user@guest`.
 Set X12_CHECK_BUDGET=1 to enable the relative drawing budgets below.
 Standard output is JSON. Diagnostics go to stderr.
 
+## Physical KMS timing
+
+The [runner](../tools/bench.py) targets the built-in Intel eDP panel at
+1366×768 on card0. Build from the repository root.
+
+```sh
+cargo build --release --locked --offline -p x12-client -p x12-server --features x12-server/egl,x12-server/kms
+cc -O2 -Wall -Wextra -Werror -Iinclude tests/kms-bench.c target/release/libx12.a $(pkg-config --cflags --libs libdrm) -ldl -lpthread -lm -o target/kms-bench
+python3 tests/kms-bench.py
+```
+
+The last command checks synthetic logs and runs the compiled client against
+the headless release server at 640×400. It verifies a pixel after each of
+70 alternating updates without reporting KMS timings.
+
+Save work, disconnect external
+displays and log into an active text VT. Run `python3 tools/bench.py`
+without sudo. The panel temporarily shows two similar dark blue colors.
+Wait for completion before switching back. Inspect the client, server and
+results.json files in the printed target/kms-bench.* directory. The runner
+creates that directory before checking console access and records failures
+in error.log. It allows up to three seconds for card access after switching
+consoles and stops if another session still owns the display. An incomplete
+run may contain only a subset of the three paths.
+
+The [client](../tests/kms-bench.c) alternates two opaque fullscreen colors
+with one outstanding request. CPU composition into dumb buffers is
+the baseline. GPU composition uses the same mutable server image with EGL scanout
+on /dev/dri/renderD128. Direct i915 scanout uses equivalent client DMA-BUFs
+and still retains a GPU snapshot. The CPU run explicitly selects software
+composition and excludes the cost of recovering from a GPU failure.
+The paths run once each in that order. Each has an initial untimed
+presentation, 10 warmups and 60 measured updates. X12 permits only one
+mutable image per connection. Before every submission all three paths fill
+that image outside the timer. This affects pacing between flips. The direct
+path presents a matching prefilled DMA-BUF instead of submitting the image.
+Allocation and the final owner-filtered pixel check are outside the samples.
+
+The start is CLOCK_MONOTONIC immediately before queueing PresentAsync or
+calling PrimeFlip. The first endpoint is the kernel flip timestamp (µs)
+on the verified CRTC. The second is receipt of both completion events or
+the synchronous direct reply. Match exactly one server callback timestamp
+(CLOCK_MONOTONIC, ns) inside each client call. Keep the original DRM
+timestamp even when it leads client feedback. Report the number and
+maximum lead in µs separately. Per-flip CRTC checks and logging affect
+feedback and pacing. A framebuffer ID check does not validate all displayed
+pixels. Reject ambiguous matches, drops, unexpected fallback and failed
+restoration. Statistics in ms include median, nearest-rank p95, extrema
+and population standard deviation. A sequence increment of N contributes
+N−1 intervening refreshes without a new flip, including the interval from
+the last warmup. This includes client and server pacing. It does not prove
+a queued frame missed a deadline or measure input-to-photon latency.
+
+The Intel test account cannot read package or core RAPL energy_uj.
+No memory-controller PMU appeared under /sys/bus/event_source/devices.
+Power and DRAM traffic remain unmeasured.
+
+An initial CPU-only run on Intel HD Graphics 405 (i915, kernel 6.18.66_1,
+libdrm 2.4.134, GBM 26.2.8) completed all 70 updates and verified the
+final snapshot and CRTC restoration. The original parser stopped before
+GPU runs because two kernel timestamps led client feedback by 137 and
+23 µs. Independent client timings for all 60 post-warmup calls gave
+63.33 ms median, 64.52 ms p95 and 0.61 ms population SD. These are
+submission-to-feedback times. The comparison below uses a fresh run of
+all three paths with callback matching.
+
+### Intel HD Graphics 405 physical results
+
+One run of `python3 tools/bench.py` with the release build above on the
+same i915 system, /dev/dri/card0, CRTC 55, 1366×768 eDP at nominal
+60.003 Hz. Both EGL runs reported Mesa Intel HD Graphics 405 (BSW) on
+/dev/dri/renderD128 with no logged CPU fallback. All 210 submissions
+matched verified callbacks. Each path passed the final snapshot pixel
+check and restored framebuffer 129. No post-warmup samples were excluded.
+
+| Path | Flip median / p95 / SD (ms) | Feedback median / p95 / SD (ms) | Refreshes without flip | Flips/s |
+| --- | ---: | ---: | ---: | ---: |
+| CPU baseline | 64.02 / 64.75 / 0.35 | 64.71 / 65.14 / 0.34 | 180 | 15.00 |
+| GPU composition | 30.79 / 31.36 / 0.40 | 31.27 / 31.76 / 0.44 | 60 | 30.00 |
+| Direct i915 | 14.33 / 14.60 / 0.23 | 14.69 / 15.09 / 0.33 | 0 | 60.00 |
+
+Rates use 60 intervals from the final warmup flip to the final measured
+flip (3,999,827 µs, 1,999,915 µs and 999,961 µs respectively). All 60
+DRM sequence increments per path were 4, 2 and 1 respectively. DRM
+timestamps led feedback on 4, 2 and 1 samples by at most 244, 229 and
+109 µs. These short runs measure a serialized solid-color workload.
+The GPU path delivered a new frame every other refresh.
+
+### GPU composition comparison
+
+Use two release builds with the same stage instrumentation and the same
+compiled client. Save the instrumented pre-optimization server as
+`target/kms-profile-before` before building the candidate in
+`target/release/x12-server`. These local executables are excluded from
+the source archive. The runner records both SHA-256 digests.
+
+From the same isolated text VT as above, run
+`python3 tools/bench.py --compare`. Both builds use EGL composition with
+client direct scanout disabled. The order is baseline then candidate for
+the fullscreen scene, then candidate and baseline for the overlay scene.
+The second scene keeps a fixed opaque 683×384 foreground over the changing
+1366×768 background. Each run uses the same 10 warmups and 60 samples.
+Check both the foreground and an exposed background pixel after the run.
+The single-session client retains only one mutable image at a time.
+
+`X12_EGL_PROFILE=1` records CLOCK_MONOTONIC boundaries for request handling
+and scene capture, cache preparation and patch uploads, draw submission,
+output conversion and completion, KMS submission through the callback, and
+feedback. The draw call may enqueue GPU work that finishes during export.
+These elapsed stages do not isolate GPU execution time. Submit-to-ready
+ends immediately before passing the exported page to KMS. The profile is
+printed after the callback and can affect feedback timing. Compare rates
+and sequence gaps as well as stage times. A single pair of runs cannot
+isolate individual optimizations or establish sustained desktop performance.
+
+The candidate recycles unpinned snapshot storage, checks transparency in
+blocks, skips the clear behind a fully covering opaque base and avoids
+blending opaque pixels and scaling 1:1 output. Test the retained scene
+separately without a physical display using the following commands.
+
+```sh
+cc -Wall -Wextra -Werror tests/egl-retained.c crates/server/src/egl.c $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/egl-retained
+LIBGL_ALWAYS_SOFTWARE=1 target/egl-retained
+```
+
+#### First profiled hardware run
+
+On the Intel system above, all four release runs passed the layer, final
+snapshot, framebuffer ID and restoration checks. Both builds used the
+hardware EGL path. The server SHA-256 prefixes were `093ced5ed903`
+(baseline) and `13f4348eb797` (candidate). Each row includes all 60
+measured samples after 10 warmups. Timings are wall milliseconds.
+
+| Scene | Build | Flips/s | Submit to ready median / p95 / SD | Previous flip to ready median | Refreshes without flip |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Fullscreen | Baseline | 24.33 | 27.48 / 29.53 / 2.71 | 31.85 | 88 |
+| Fullscreen | Candidate | 30.25 | 17.24 / 17.74 / 1.21 | 21.40 | 59 |
+| Overlay | Candidate | 30.25 | 17.43 / 17.98 / 0.75 | 21.94 | 59 |
+| Overlay | Baseline | 22.50 | 27.84 / 29.50 / 3.69 | 32.22 | 100 |
+
+Subtract the preceding DRM flip timestamp from each ready timestamp
+before taking the median. This includes client feedback, the untimed fill
+and scheduling before the next submission. The 16.67 ms refresh period
+elapsed before readiness in 56/60 fullscreen and 59/60 overlay candidate
+samples. Both candidate runs had one single-refresh interval and 59
+two-refresh intervals. The panel did not sustain 60 composition flips/s.
+
+The largest stage change was in cache preparation and patch upload.
+Median time fell from 12.84 to 5.06 ms fullscreen and from 12.76 to
+5.06 ms with the overlay. Export and completion fell from 10.19 to 7.97 ms
+and 10.58 to 8.11 ms respectively. Request and scene handling remained
+near 4 ms. Prior unprofiled GPU composition reached 30.00 flips/s with
+one window. The slower profiled baseline makes repeated comparisons
+necessary before attributing a sustained rate improvement to these edits.
+Next, separate opacity checks from upload time and measure the interval
+between feedback and the following submit. Keep the one-request baseline
+when evaluating any change to queuing.
+
 ## Measurement
 
 [Baseline](benchmark.json) and [repeat](benchmark-check.json) used the

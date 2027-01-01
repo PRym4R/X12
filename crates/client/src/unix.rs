@@ -95,7 +95,7 @@ impl Client {
         }
     }
 
-    /// Submit a complete, immutable VirtIO XRGB8888 scanout buffer.
+    /// Submit a complete, immutable XRGB8888 page for VirtIO or opt-in i915 scanout.
     /// Reuse only after a later successful replacement or prime_end.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     pub fn prime_flip(

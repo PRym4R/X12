@@ -1,0 +1,141 @@
+--- test/testvulkan.c
++++ test/testvulkan-x12.c
+@@ -34,6 +34,8 @@
+ #include "../src/video/khronos/vulkan/vulkan.h"
+ #endif
+ #include "SDL_vulkan.h"
++/* X12 adaptation: export each acquired image before headless presentation. */
++#include "x12_vulkan.h"
+ 
+ #ifndef UINT64_MAX /* VS2008 */
+ #define UINT64_MAX 18446744073709551615
+@@ -151,6 +153,7 @@
+ typedef struct VulkanContext
+ {
+     SDL_Window *window;
++    X12Export output;
+     VkInstance instance;
+     VkDevice device;
+     VkSurfaceKHR surface;
+@@ -226,7 +229,7 @@
+     VkResult result;
+ 
+     appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+-    appInfo.apiVersion = VK_API_VERSION_1_0;
++    appInfo.apiVersion = VK_API_VERSION_1_1;
+     instanceCreateInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+     instanceCreateInfo.pApplicationInfo = &appInfo;
+     if (!SDL_Vulkan_GetInstanceExtensions(NULL, &extensionCount, NULL)) {
+@@ -453,6 +456,10 @@
+     VkDeviceCreateInfo deviceCreateInfo = { 0 };
+     static const char *const deviceExtensionNames[] = {
+         VK_KHR_SWAPCHAIN_EXTENSION_NAME,
++        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++        VK_EXT_PHYSICAL_DEVICE_DRM_EXTENSION_NAME,
++        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
+     };
+     VkResult result;
+ 
+@@ -639,15 +646,21 @@
+         (vulkanContext->surfaceFormats[0].format == VK_FORMAT_UNDEFINED)) {
+         // aren't any preferred formats, so we pick
+         vulkanContext->surfaceFormat.colorSpace = VK_COLORSPACE_SRGB_NONLINEAR_KHR;
+-        vulkanContext->surfaceFormat.format = VK_FORMAT_R8G8B8A8_UNORM;
++        vulkanContext->surfaceFormat.format = VK_FORMAT_B8G8R8A8_UNORM;
+     } else {
+         vulkanContext->surfaceFormat = vulkanContext->surfaceFormats[0];
+         for (i = 0; i < vulkanContext->surfaceFormatsCount; i++) {
+-            if (vulkanContext->surfaceFormats[i].format == VK_FORMAT_R8G8B8A8_UNORM) {
++            if (vulkanContext->surfaceFormats[i].format == VK_FORMAT_B8G8R8A8_UNORM) {
+                 vulkanContext->surfaceFormat = vulkanContext->surfaceFormats[i];
+                 break;
+             }
+         }
++    }
++
++    if (vulkanContext->surfaceFormat.format != VK_FORMAT_B8G8R8A8_UNORM ||
++        !(vulkanContext->surfaceCapabilities.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "X12 requires transferable BGRA8");
++        quit(2);
+     }
+ 
+     // get size
+@@ -676,7 +689,7 @@
+     createInfo.imageColorSpace = vulkanContext->surfaceFormat.colorSpace;
+     createInfo.imageExtent = vulkanContext->swapchainSize;
+     createInfo.imageArrayLayers = 1;
+-    createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
++    createInfo.imageUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+     createInfo.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;
+     createInfo.preTransform = vulkanContext->surfaceCapabilities.currentTransform;
+     createInfo.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+@@ -882,8 +895,15 @@
+     vkCmdClearColorImage(commandBuffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearColor, 1, &clearRange);
+     recordPipelineImageBarrier(commandBuffer,
+                                VK_ACCESS_TRANSFER_WRITE_BIT,
++                               VK_ACCESS_TRANSFER_READ_BIT,
++                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                               image);
++    x12_vk_copy(&vulkanContext->output, commandBuffer, image);
++    recordPipelineImageBarrier(commandBuffer,
++                               VK_ACCESS_TRANSFER_READ_BIT,
+                                VK_ACCESS_MEMORY_READ_BIT,
+-                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                                VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
+                                image);
+     result = vkEndCommandBuffer(commandBuffer);
+@@ -915,6 +935,12 @@
+     getSurfaceFormats();
+     if (!createSwapchain()) {
+         return SDL_FALSE;
++    }
++    if (vulkanContext->output.buffer ||
++        x12_vk_init(&vulkanContext->output, vulkanContext->physicalDevice, vulkanContext->device,
++                    vulkanContext->graphicsQueueFamilyIndex, vulkanContext->swapchainSize)) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "X12 fixed swapchain: %s", SDL_GetError());
++        quit(2);
+     }
+     createCommandPool();
+     createCommandBuffers();
+@@ -971,6 +997,7 @@
+             }
+ 
+             if (vulkanContext->device && vkDestroyDevice) {
++                x12_vk_destroy(&vulkanContext->output, vulkanContext->device);
+                 vkDestroyDevice(vulkanContext->device, NULL);
+             }
+ 
+@@ -1055,6 +1082,11 @@
+         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "vkQueueSubmit(): %s\n", getVulkanResultString(result));
+         quit(2);
+     }
++    if (x12_vk_publish(&vulkanContext->output, vulkanContext->window,
++                       vulkanContext->device, vulkanContext->fences[frameIndex])) {
++        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", SDL_GetError());
++        quit(2);
++    }
+     presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+     presentInfo.waitSemaphoreCount = 1;
+     presentInfo.pWaitSemaphores = &vulkanContext->renderingFinishedSemaphore;
+@@ -1072,6 +1104,10 @@
+                      getVulkanResultString(result));
+         quit(2);
+     }
++    SDL_Log("X12 Vulkan presented RGB %d %d %d",
++            (int)(clearColor.float32[0] * 255 + 0.5),
++            (int)(clearColor.float32[1] * 255 + 0.5),
++            (int)(clearColor.float32[2] * 255 + 0.5));
+     SDL_Vulkan_GetDrawableSize(vulkanContext->window, &w, &h);
+     if (w != (int)vulkanContext->swapchainSize.width || h != (int)vulkanContext->swapchainSize.height) {
+         return createNewSwapchainAndSwapchainSpecificStuff();
+@@ -1090,6 +1126,7 @@
+     /* Enable standard application logging */
+     SDL_LogSetPriority(SDL_LOG_CATEGORY_APPLICATION, SDL_LOG_PRIORITY_INFO);
+ 
++    X12_EnableVulkanBridge();
+     /* Initialize test framework */
+     state = SDLTest_CommonCreateState(argv, SDL_INIT_VIDEO);
+     if (!state) {

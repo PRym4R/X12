@@ -1,4 +1,15 @@
-/* X12 software video driver for SDL 2.32.4, Linux x86-64. */
+/* X12 software, GLES2 and Vulkan video driver for SDL 2.32.4, Linux x86-64. */
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <linux/sync_file.h>
+#include <xf86drm.h>
+#include <unistd.h>
+#include <gbm.h>
+#include <drm_fourcc.h>
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES2/gl2.h>
 #include "SDL_internal.h"
 #include "SDL.h"
 #include "video/SDL_sysvideo.h"
@@ -8,15 +19,27 @@
 
 typedef struct {
     X12Surface surface;
+    struct gbm_surface *gbm;
+    EGLSurface egl;
+    EGLConfig config;
+    SDL_bool submitted;
     Uint8 *pixels;
     int pitch, height;
 } X12Window;
 
 typedef struct {
     X12 *client;
+    int fd;
+    struct gbm_device *gbm;
+    EGLDisplay display;
+    PFNEGLDUPNATIVEFENCEFDANDROIDPROC export_fence;
+    SDL_threadID owner;
     Uint32 num, den, features;
     SDL_bool text, lost;
 } X12Video;
+
+#include "SDL_x12gles.h"
+#include "SDL_x12vulkan.h"
 
 static int video_init(_THIS)
 {
@@ -49,7 +72,7 @@ static int subscribe(X12Video *v, SDL_Window *w)
 {
     Uint32 mask = X12_MASK_CLICK | X12_MASK_KEYBOARD | X12_MASK_DRAG;
     if (v->features & X12_CAP_INPUT_STATE) mask |= X12_MASK_STATE;
-    if (w->flags & SDL_WINDOW_RESIZABLE) mask |= X12_MASK_RESIZE;
+    if ((w->flags & SDL_WINDOW_RESIZABLE) && !(w->flags & (SDL_WINDOW_OPENGL | SDL_WINDOW_VULKAN))) mask |= X12_MASK_RESIZE;
     if (v->text && (v->features & X12_CAP_TEXT)) mask |= X12_MASK_TEXT;
     return x12_subscribe(v->client, w->id, mask);
 }
@@ -65,7 +88,8 @@ static int create_window(_THIS, SDL_Window *w)
     }
     w->driverdata = d;
     if (subscribe(v, w)) return SDL_SetError("X12: input subscription failed");
-    return prepare(v, w, w->w, w->h);
+    if (prepare(v, w, w->w, w->h)) return -1;
+    return (w->flags & SDL_WINDOW_OPENGL) ? gl_window(_this, w) : 0;
 }
 
 static void destroy_window(_THIS, SDL_Window *w)
@@ -73,6 +97,7 @@ static void destroy_window(_THIS, SDL_Window *w)
     X12Video *v = _this->driverdata;
     X12Window *d = w->driverdata;
     if (!d) return;
+    gl_destroy_surface(v, d);
     x12_destroy_window(v->client, w->id);
     SDL_free(d->pixels);
     SDL_free(d);
@@ -167,6 +192,11 @@ static void pump(_THIS)
         if (rc == X12_AGAIN) return;
         if (rc) goto lost;
         if (e.type == X12_OUTPUT_SCALE_CHANGED) {
+            for (w = _this->windows; w; w = w->next)
+                if (w->driverdata && (w->flags & (SDL_WINDOW_OPENGL | SDL_WINDOW_VULKAN))) {
+                    SDL_LogError(SDL_LOG_CATEGORY_VIDEO, "X12: GPU output changes unsupported");
+                    goto lost;
+                }
             Uint32 size[4];
             v->num = e.a;
             v->den = e.b;
@@ -310,9 +340,29 @@ static SDL_VideoDevice *create_device(void)
         return NULL;
     }
     d->driverdata = v;
+    v->fd = -1;
+    v->owner = SDL_ThreadID();
+    if (SDL_getenv("X12_SDL_RENDER_NODE")) {
+        d->GL_LoadLibrary = gl_load;
+        d->GL_UnloadLibrary = gl_unload;
+        d->GL_GetProcAddress = gl_proc;
+        d->GL_CreateContext = gl_create;
+        d->GL_DeleteContext = gl_delete;
+        d->GL_MakeCurrent = gl_current;
+        d->GL_SwapWindow = gl_swap;
+        d->GL_GetDrawableSize = pixel_size;
+    }
+    if (vk_bridge) {
+        d->Vulkan_LoadLibrary = vk_load;
+        d->Vulkan_UnloadLibrary = vk_unload;
+        d->Vulkan_GetInstanceExtensions = vk_extensions;
+        d->Vulkan_CreateSurface = vk_surface;
+        d->Vulkan_GetDrawableSize = pixel_size;
+    }
     v->client = x12_connect_v02(path, X12_CAP_SCALE | X12_CAP_INPUT | X12_CAP_PIXELS32,
                                X12_CAP_TEXT | X12_CAP_LIVE_SCALE | X12_CAP_REUSE_RGB |
-                               X12_CAP_INPUT_STATE | X12_CAP_CLIPBOARD, &v->features);
+                               X12_CAP_INPUT_STATE | X12_CAP_CLIPBOARD |
+                               (d->GL_CreateContext || vk_bridge ? X12_CAP_EGL_PRESENT : 0), &v->features);
     if (!v->client) {
         delete_device(d);
         SDL_SetError("X12: cannot connect to %s", path);
@@ -338,4 +388,4 @@ static SDL_VideoDevice *create_device(void)
     return d;
 }
 
-VideoBootStrap X12_bootstrap = { "x12", "X12 software display", create_device, NULL };
+VideoBootStrap X12_bootstrap = { "x12", "X12 display", create_device, NULL };

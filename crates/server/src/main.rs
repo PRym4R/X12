@@ -310,6 +310,97 @@ fn egl_check(args: &[std::ffi::OsString]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+fn kms_options(
+    args: &[std::ffi::OsString],
+) -> io::Result<(u32, Option<output::kms::Pair>, &[std::ffi::OsString])> {
+    use output::kms::Pair;
+    let parse = |value: &std::ffi::OsStr| {
+        value
+            .to_str()
+            .and_then(|s| s.parse::<std::num::NonZeroU32>().ok())
+            .map(|id| id.get())
+            .ok_or_else(|| io::Error::other("Expected a positive DRM connector ID"))
+    };
+    let (connector, input) = match args {
+        [flag, value, rest @ ..] if flag == "--connector" => (parse(value)?, rest),
+        _ => (0, args),
+    };
+    let (pair, input) = match input {
+        [flag, value, rest @ ..] if (flag == "--mirror" || flag == "--right") && connector != 0 => {
+            let id = parse(value)?;
+            if id == connector {
+                return Err(io::Error::other(
+                    "Dual output requires two distinct connectors",
+                ));
+            }
+            (
+                Some(if flag == "--right" {
+                    Pair::Right(id)
+                } else {
+                    Pair::Mirror(id)
+                }),
+                rest,
+            )
+        }
+        _ => (None, input),
+    };
+    match input {
+        [] => (),
+        [mouse, _] if mouse == "--mouse" => (),
+        [mouse, _, keyboard, _] if mouse == "--mouse" && keyboard == "--keyboard" => (),
+        _ => {
+            return Err(io::Error::other(
+                "Expected [--connector ID [--mirror ID | --right ID]] [--mouse DEVICE [--keyboard DEVICE]]",
+            ))
+        }
+    }
+    Ok((connector, pair, input))
+}
+
+#[cfg(all(test, feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn kms_connector_options() {
+    use output::kms::Pair;
+    let parse = |s: &str| {
+        let args: Vec<_> = s.split_whitespace().map(std::ffi::OsString::from).collect();
+        kms_options(&args).map(|(id, mirror, input)| (id, mirror, input.to_vec()))
+    };
+    assert_eq!(parse("").unwrap(), (0, None, vec![]));
+    assert_eq!(parse("--connector 115").unwrap(), (115, None, vec![]));
+    let inputs = parse("--mouse m --keyboard k").unwrap();
+    assert_eq!(
+        parse("--connector 4 --mouse m --keyboard k").unwrap(),
+        (4, None, inputs.2.clone())
+    );
+    assert_eq!(
+        parse("--connector 4 --mirror 6 --mouse m --keyboard k").unwrap(),
+        (4, Some(Pair::Mirror(6)), inputs.2)
+    );
+    assert_eq!(
+        parse("--connector 4 --right 6 --mouse m").unwrap(),
+        (4, Some(Pair::Right(6)), vec!["--mouse".into(), "m".into()])
+    );
+    for bad in [
+        "--right 6",
+        "--connector 4 --right 4",
+        "--connector 4 --right 5 --mirror 6",
+        "--mirror 6",
+        "--connector 6 --mirror 6",
+        "--connector 1 --mirror 0",
+        "--connector 4 --mirror",
+        "--connector 1 --mirror 2 --mirror 3",
+        "--connector",
+        "--connector 0",
+        "--connector -1",
+        "--connector 4294967296",
+        "--connector 2 --connector 3",
+        "--connector 1 --keyboard k",
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
+
 fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.first().is_some_and(|a| a == "--egl-check") {
@@ -326,19 +417,38 @@ fn main() -> io::Result<()> {
         .configure_output(display::Size::default())?;
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     if args.first().is_some_and(|a| a == "--kms") {
-        if !(args.len() == 6
-            || (args.len() == 8 && args[6] == "--mouse")
-            || (args.len() == 10 && args[6] == "--mouse" && args[8] == "--keyboard"))
-            || args[4] != "--vt"
+        if args.len() < 6 || args[4] != "--vt" {
+            return Err(io::Error::other(
+                "usage: x12-server --kms NEW_DIRECTORY CARD WIDTHxHEIGHT --vt N [--connector ID [--mirror ID | --right ID]] [--mouse DEVICE [--keyboard DEVICE]]",
+            ));
+        }
+        let (connector, pair, input) = kms_options(&args[6..])?;
+        if pair.is_some()
+            && (matches!(std::env::var("X12_PRIME").as_deref(), Ok("i915" | "virtio"))
+                || matches!(
+                    std::env::var("X12_KMS_CURSOR").as_deref(),
+                    Ok("1" | "check")
+                ))
+        {
+            return Err(io::Error::other("Dual output does not support client direct scanout or hardware cursors. Unset X12_PRIME and X12_KMS_CURSOR"));
+        }
+        if pair.is_some()
+            && std::env::var("X12_EGL_SCANOUT").as_deref() == Ok("1")
+            && (!cfg!(feature = "egl")
+                || !input.is_empty()
+                || !std::env::var("X12_EGL_COMPOSE")
+                    .is_ok_and(|s| s.starts_with("/dev/dri/renderD")))
         {
             return Err(io::Error::other(
-                "usage: x12-server --kms NEW_DIRECTORY CARD WIDTHxHEIGHT --vt N [--mouse DEVICE [--keyboard DEVICE]]",
+                "Dual GPU output requires an EGL build, X12_EGL_COMPOSE render node and no mouse",
             ));
         }
         let invalid = |_| io::ErrorKind::InvalidInput;
         let mode = args[3].to_string_lossy();
         let (w, h) = mode.split_once('x').ok_or(io::ErrorKind::InvalidInput)?;
         let card = output::kms::Card {
+            connector,
+            pair,
             path: args[2].clone().into(),
             width: w.parse().map_err(invalid)?,
             height: h.parse().map_err(invalid)?,
@@ -349,8 +459,8 @@ fn main() -> io::Result<()> {
             output::Output::Kms(card),
             Some(std::path::Path::new(&args[1])),
             Some(args[5].to_string_lossy().parse().map_err(invalid)?),
-            args.get(7).map(std::path::Path::new),
-            args.get(9).map(std::path::Path::new),
+            input.get(1).map(std::path::Path::new),
+            input.get(3).map(std::path::Path::new),
         );
     }
     #[cfg(not(all(feature = "kms", target_os = "linux", target_arch = "x86_64")))]
@@ -467,7 +577,13 @@ fn serve_transport(
         session.id,
         1,
         if kms { 2 } else { 1 },
-        native.image_pixels() * 4,
+        // Image allocation is still checked against the current output
+        // on every create. A KMS session may grow after negotiation.
+        if kms {
+            4096 * 2160 * 4
+        } else {
+            native.image_pixels() * 4
+        },
     )));
     let mut last = 0;
     let mut negotiated = None;
@@ -486,11 +602,13 @@ fn serve_transport(
         }
         #[cfg(feature = "kms")]
         if kms && session.display.lock().unwrap().prime.is_some() {
-            local |= x12_wire::CAP_PRIME
-                | x12_wire::CAP_PRIME_RELEASE
-                | x12_wire::CAP_PRIME_ACQUIRE
-                | x12_wire::CAP_PRIME_ASYNC
-                | x12_wire::CAP_PRIME_RETAINED;
+            local |= x12_wire::CAP_PRIME;
+            if !session.display.lock().unwrap().prime_i915 {
+                local |= x12_wire::CAP_PRIME_RELEASE
+                    | x12_wire::CAP_PRIME_ACQUIRE
+                    | x12_wire::CAP_PRIME_ASYNC
+                    | x12_wire::CAP_PRIME_RETAINED;
+            }
             if session.display.lock().unwrap().prime_syncobj {
                 local |= x12_wire::CAP_PRIME_SYNCOBJ | x12_wire::CAP_PRIME_FENCED;
             }
@@ -549,7 +667,10 @@ fn serve_transport(
             return Err(io::ErrorKind::InvalidData.into());
         }
         #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
-        if f.major == 0 && negotiated.is_some_and(|bits| bits & x12_wire::CAP_EGL_PRESENT != 0) {
+        if f.major == 0
+            && negotiated
+                .is_some_and(|bits| bits & (x12_wire::CAP_EGL_PRESENT | x12_wire::CAP_PRIME) != 0)
+        {
             display::compositor::ensure_cpu(&session, port.as_ref(), f.minor, &f.data)?;
         }
         let mut feedback = None;

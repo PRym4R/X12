@@ -59,7 +59,7 @@ int main(int argc, char **argv) {
     CHECK(fd >= 0);
     CHECK(!atexit(restore));
     uint32_t pitch;
-    struct output *o = x12_kms_start(fd, 800, 600, &pitch);
+    struct output *o = x12_kms_start(fd, 800, 600, &pitch, &(uint32_t){0});
     if (!o) { perror("KMS start"); return 1; }
     active = o;
     uint32_t crtc = o->saved->crtc_id, original = o->saved->buffer_id;

@@ -17,6 +17,7 @@ type Event = (u16, u16, i32);
 pub struct Device {
     file: File,
     keyboard: bool,
+    touchpad: Option<Touchpad>,
     pending: std::collections::VecDeque<((i64, i64), Event)>,
 }
 
@@ -107,7 +108,7 @@ fn configure(file: File, keyboard: bool) -> io::Result<Device> {
             return Err(io::Error::last_os_error());
         }
     }
-    // Require REL_X, REL_Y and BTN_LEFT. Refuse mixed keyboard devices.
+    // Require BTN_LEFT and refuse mixed keyboard devices.
     if keyboard {
         let has = |key: usize| keys[key / 8] & (1 << (key % 8)) != 0;
         if ![1, 28, 29, 30, 56, 57].into_iter().all(has) || has(272) {
@@ -115,11 +116,14 @@ fn configure(file: File, keyboard: bool) -> io::Result<Device> {
                 "Expected a keyboard without mouse buttons",
             ));
         }
-    } else if axes[0] & 3 != 3 || keys[34] & 1 == 0 || keys[..32].iter().any(|&v| v != 0) {
-        return Err(io::Error::other(
-            "Expected a relative mouse without keyboard keys",
-        ));
+    } else if keys[34] & 1 == 0 || keys[..32].iter().any(|&v| v != 0) {
+        return Err(io::Error::other("Expected a pointer without keyboard keys"));
     }
+    let touchpad = if !keyboard && axes[0] & 3 != 3 {
+        Some(Touchpad::open(fd, &keys)?)
+    } else {
+        None
+    };
     // EVIOCGRAB takes a nonzero scalar to request exclusive delivery.
     if unsafe { ioctl(fd, 0x40044590, 1usize) } < 0 {
         return Err(io::Error::last_os_error());
@@ -132,6 +136,7 @@ fn configure(file: File, keyboard: bool) -> io::Result<Device> {
     Ok(Device {
         file,
         keyboard,
+        touchpad,
         pending: Default::default(),
     })
 }
@@ -197,6 +202,10 @@ pub fn read(
         let Some((_, event)) = source.pending.pop_front() else {
             break;
         };
+        if let Some(pad) = &mut source.touchpad {
+            pad.event(event, events);
+            continue;
+        }
         match event {
             (2, 0 | 1 | 6 | 8, _) | (1, 272, _) if !source.keyboard => events.push(event),
             (1, 1..=255, 0..=2) if source.keyboard => events.push(event),
@@ -204,4 +213,137 @@ pub fn read(
         }
     }
     Ok(None)
+}
+
+/// Linux touchpads report an absolute primary contact and tool count.
+/// Convert only complete single-finger reports to relative pointer motion.
+#[derive(Default)]
+struct Touchpad {
+    pos: [i32; 2],
+    resolution: [i32; 2],
+    previous: Option<[i32; 2]>,
+    remainder: [i64; 2],
+    touching: bool,
+    finger: bool,
+}
+
+impl Touchpad {
+    fn open(fd: i32, keys: &[u8]) -> io::Result<Self> {
+        let mut properties = [0u8; 8];
+        let mut axes = [0u8; 8];
+        // EVIOCGPROP, EVIOCGBIT(EV_ABS). Exclude direct touchscreens.
+        if unsafe { ioctl(fd, 0x80084509, properties.as_mut_ptr()) } < 0
+            || unsafe { ioctl(fd, 0x80084523, axes.as_mut_ptr()) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let has = |key: usize| keys[key / 8] & (1 << (key % 8)) != 0;
+        if properties[0] & 3 != 1 || axes[0] & 3 != 3 || !has(325) || !has(330) {
+            return Err(io::Error::other(
+                "Expected a relative mouse or indirect finger touchpad",
+            ));
+        }
+        let mut pad = Self::default();
+        for axis in 0..2 {
+            let mut info = [0i32; 6];
+            // EVIOCGABS seeds axes that may stay unchanged on first contact.
+            if unsafe { ioctl(fd, 0x80184540 + axis as u64, info.as_mut_ptr()) } < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if info[2] <= info[1] || info[5] <= 0 {
+                return Err(io::Error::other("Touchpad needs calibrated X and Y axes"));
+            }
+            pad.pos[axis] = info[0];
+            pad.resolution[axis] = info[5];
+        }
+        eprintln!("X12 touchpad enabled resolution={:?}", pad.resolution);
+        Ok(pad)
+    }
+
+    fn event(&mut self, event: Event, events: &mut Vec<Event>) {
+        match event {
+            (3, axis @ 0..=1, value) => self.pos[axis as usize] = value,
+            (1, 325 | 330, value) => {
+                if event.1 == 325 {
+                    self.finger = value != 0;
+                } else {
+                    self.touching = value != 0;
+                }
+                if !self.touching || !self.finger {
+                    self.previous = None;
+                    self.remainder = [0; 2];
+                }
+            }
+            (1, 272, 0 | 1) => events.push(event),
+            (0, 0, _) if self.touching && self.finger => {
+                let Some(old) = self.previous.replace(self.pos) else {
+                    return;
+                };
+                for (axis, start) in old.into_iter().enumerate() {
+                    // 18 screen pixels/mm. Preserve fractional motion across reports.
+                    let distance =
+                        (i64::from(self.pos[axis]) - i64::from(start)) * 18 + self.remainder[axis];
+                    let scale = i64::from(self.resolution[axis]);
+                    self.remainder[axis] = distance % scale;
+                    let delta = (distance / scale).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+                    if delta != 0 {
+                        events.push((2, axis as u16, delta));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod touchpad_tests {
+    use super::*;
+    #[test]
+    fn reports_reanchor_and_ignore_multiple_fingers() {
+        let mut pad = Touchpad {
+            resolution: [31, 31],
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        for event in [
+            (1, 325, 1),
+            (1, 330, 1),
+            (3, 0, 900),
+            (3, 1, 300),
+            (0, 0, 0),
+            (3, 0, 931),
+            (3, 1, 269),
+        ] {
+            pad.event(event, &mut events);
+        }
+        assert!(events.is_empty());
+        pad.event((0, 0, 0), &mut events);
+        assert_eq!(events, [(2, 0, 18), (2, 1, -18)]);
+        events.clear();
+        for key in [330, 325] {
+            for event in [
+                (1, key, 0),
+                (3, 0, 10),
+                (0, 0, 0),
+                (1, key, 1),
+                (3, 0, 800),
+                (0, 0, 0),
+            ] {
+                pad.event(event, &mut events);
+            }
+            assert!(events.is_empty());
+        }
+        for event in [
+            (3, 0, 801),
+            (0, 0, 0),
+            (3, 0, 802),
+            (0, 0, 0),
+            (1, 272, 1),
+            (1, 272, 0),
+        ] {
+            pad.event(event, &mut events);
+        }
+        assert_eq!(events, [(2, 0, 1), (1, 272, 1), (1, 272, 0)]);
+    }
 }

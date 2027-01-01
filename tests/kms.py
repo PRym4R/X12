@@ -24,12 +24,12 @@ def scanout():
     return (int(fb[1]), mode[1]) if fb and mode else (0, "")
 
 
-def pixel(fb, x=380, y=280):
+def pixel(fb, x=380, y=280, size=(800, 600)):
     # Query the active framebuffer independently using the Linux x86-64 ABI.
     with open("/dev/dri/card0", "r+b", buffering=0) as card:
         data = fcntl.ioctl(card, 0xC01C64AD, struct.pack("7I", fb, 0, 0, 0, 0, 0, 0))
         _, w, h, pitch, bits, _, handle = struct.unpack("7I", data)
-        assert (w, h, bits) == (800, 600, 32) and handle
+        assert (w, h) == size and bits == 32 and handle
         info = fcntl.ioctl(card, 0xC01064B3, struct.pack("IIQ", handle, 0, 0))
         offset = struct.unpack("IIQ", info)[2]
         with mmap.mmap(card.fileno(), pitch*h, prot=mmap.PROT_READ, offset=offset) as view:
@@ -398,6 +398,23 @@ with tempfile.TemporaryDirectory() as tmp, open("/dev/tty1", "rb") as tty, ExitS
                 assert pixel(fb, 12*n//d-1, 8*n//d) == color
                 assert pixel(fb, 12*n//d, 8*n//d) == 0x137BA5
             print("PASS: live KMS scaling, legacy repaint and incremental feedback")
+            # Existing clients and images survive the modeset. Invalid and
+            # unchanged dimensions must produce no extra output events.
+            server.stdin.write(b"mode 801x601\nmode 800x600\n")
+            for width, height in [(1280, 800), (800, 600)]:
+                name = f"{width}x{height}"
+                server.stdin.write(f"mode {name}\n".encode())
+                server.stdin.flush()
+                for watcher in (c, adaptive):
+                    watcher.event(1, (0, 1, 1), 3)
+                    assert watcher.call(21) == (width, height, 1, 1)
+                assert legacy.call(6)[:2] == (width, height)
+                def restored():
+                    fb, active = scanout()
+                    return (active == name and pixel(fb, 100, 100, (width, height)) == 0x137BA5
+                            and pixel(fb, 1, 1, (width, height)) == 0x559944)
+                wait(restored)
+            print("PASS: live KMS mode round trip and retained window pixels")
     finally:
         server.terminate()
         server.wait(timeout=8)

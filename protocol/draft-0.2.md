@@ -273,6 +273,18 @@ Direct frames bypass composition and readback. Software snapshot reads
 still return the last ordinary presentation. A repaint, VT return or
 disconnect restores software composition. Core 31 never requests a release event.
 
+### Experimental i915 profile (cores 31–32)
+
+An isolated server started with `X12_PRIME=i915` and EGL scanout accepts
+the same synchronous messages from trusted clients using i915 DMA-BUFs.
+The producer and server select this profile out of band. The server
+offers only the base PRIME capability, with no tracked or asynchronous
+extensions. The same immutability and replacement rules apply. A successful
+flip updates the window snapshot from an opaque GPU copy. Private output
+reads and composition after exposure therefore see the last accepted
+direct frame. PrimeEnd restores composition using this snapshot.
+Submit a new eligible page to return to direct scanout.
+
 ### Tracked scanout (core 33)
 
 Negotiate both 131072 and 262144. PrimeTracked uses the PrimeFlip payload
@@ -690,11 +702,19 @@ to use the native mode. Window geometry, resize events and pointer events
 are logical. Trusted pointer input is physical. Legacy Present supplies
 one buffer pixel per logical pixel. Its dimensions remain unchanged.
 
+Experimental extended KMS sessions with X12_RIGHT_SCALE expose a single
+bounding rectangle. GetDisplay reports logical bounds. GetOutput reports
+the combined physical dimensions and the left ratio. The right ratio and
+per-panel geometry cannot be discovered through this draft. ReadOutput
+and trusted input use the appropriate local transform on each side.
+
 With bit 4096, Setup success precedes all OutputScaleChanged events
 (kind 3, major 3, minor 1). The three u32 words are reserved zero,
 numerator and denominator. The event header uses the latest reply
 sequence. Query GetOutput after Setup for the initial value. Equivalent
-ratios and rejected operator commands generate no events. Slow consumers
+scale-only requests and rejected operator commands generate no events.
+A successful physical resolution change sends the current ratio even if
+unchanged. Query GetOutput again for the updated pixel dimensions. Slow consumers
 are disconnected on event queue overflow. Clients without this bit
 receive no output events.
 

@@ -5,7 +5,7 @@ use std::{
     ffi::c_void,
     fs::File,
     io,
-    os::fd::AsRawFd,
+    os::fd::{AsRawFd, FromRawFd},
     ptr::NonNull,
     sync::{mpsc, Arc, Weak},
     time::Duration,
@@ -25,6 +25,16 @@ struct Layer {
 }
 
 extern "C" {
+    fn x12_comp_time_ns() -> u64;
+    #[cfg(feature = "kms")]
+    fn x12_comp_layout(ctx: *mut c_void, w: u32, h: u32, split: u32, ratios: *const u32) -> i32;
+    #[cfg(any(feature = "kms", test))]
+    fn x12_comp_enable_output(ctx: *mut c_void, w: u32, h: u32, extended: i32) -> i32;
+    #[cfg(feature = "kms")]
+    fn x12_comp_keep_xrgb(ctx: *mut c_void, fd: i32, pitch: u32) -> u32;
+    fn x12_comp_fault(ctx: *mut c_void) -> i32;
+    fn x12_comp_export(ctx: *mut c_void, pitch: *mut u32, right: *mut i32) -> i32;
+    fn x12_comp_recover_output(ctx: *mut c_void, out: *mut u32, count: usize) -> i32;
     fn x12_comp_snapshot(buffer: u32, out: *mut u32, len: usize) -> i32;
     fn x12_comp_can_import(ctx: *mut c_void) -> i32;
     fn x12_comp_import(ctx: *mut c_void, fd: i32, w: i32, h: i32, pitch: i32) -> u32;
@@ -112,7 +122,14 @@ const CACHE_BYTES: usize = 64 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 64;
 
 fn transparent_pixel(pixels: &[u32]) -> Option<usize> {
-    pixels.iter().position(|p| p >> 24 != 0)
+    // Reduce whole blocks without a branch per opaque pixel. Locate the
+    // first nonzero transparency byte exactly for subsequent partial edits.
+    for (i, block) in pixels.chunks(64).enumerate() {
+        if block.iter().fold(0, |bits, p| bits | p) >> 24 != 0 {
+            return block.iter().position(|p| p >> 24 != 0).map(|j| 64 * i + j);
+        }
+    }
+    None
 }
 
 struct Cached {
@@ -134,6 +151,7 @@ impl Drop for Cached {
 pub(crate) struct Renderer {
     cache: BTreeMap<(u32, u32), Cached>,
     cache_limit: usize,
+    profile: bool,
     ctx: NonNull<c_void>,
     _device: Option<File>,
 }
@@ -146,12 +164,97 @@ impl Drop for Renderer {
 }
 
 impl Renderer {
+    fn check_gpu(&self) -> io::Result<()> {
+        if unsafe { x12_comp_fault(self.ctx.as_ptr()) } != 0 {
+            return Err(io::Error::other(
+                "GPU completion uncertain; refusing to publish frame",
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(any(feature = "kms", test))]
+    pub(crate) fn enable_output(&mut self, size: Size, extended: bool) -> bool {
+        unsafe {
+            x12_comp_enable_output(self.ctx.as_ptr(), size.width, size.height, extended.into()) != 0
+        }
+    }
+
+    #[cfg(feature = "kms")]
+    pub(crate) fn configure_layout(&mut self, size: Size, layout: super::extended::Layout) -> bool {
+        // The compositor copies all four validated ratio terms before returning.
+        unsafe {
+            x12_comp_layout(
+                self.ctx.as_ptr(),
+                size.width,
+                size.height,
+                layout.split,
+                layout.ratios.as_ptr(),
+            ) != 0
+        }
+    }
+
+    // Synchronous PRIME pins the sender until the flip and snapshot commit.
+    // Keep the old cache intact when the driver rejects the new page.
+    #[cfg(feature = "kms")]
+    pub(crate) fn direct(
+        &mut self,
+        shared: &crate::Shared,
+        key: (u32, u32),
+        file: &File,
+        pitch: u32,
+        flip: impl FnOnce() -> io::Result<Result<(), u32>>,
+    ) -> io::Result<Result<(), u32>> {
+        self.check_gpu()?;
+        let size = shared.lock().unwrap().native();
+        let len = size.width as usize * size.height as usize;
+        if len * 4 > self.cache_limit {
+            return Ok(Err(3));
+        }
+        let buffer = unsafe { x12_comp_keep_xrgb(self.ctx.as_ptr(), file.as_raw_fd(), pitch) };
+        self.check_gpu()?;
+        if buffer == 0 {
+            return Ok(Err(1));
+        }
+        let frame = Arc::new(WindowFrame {
+            len,
+            pixels: Default::default(),
+        });
+        let snapshot = Cached {
+            buffer,
+            bytes: len * 4,
+            transparent: None,
+            frame: Arc::downgrade(&frame),
+        };
+        if !shared.lock().unwrap().prime_target(key.0, key.1) {
+            return Ok(Err(4));
+        }
+        if let Err(code) = flip()? {
+            return Ok(Err(code));
+        }
+        // Other clients can add windows while the kernel completes the flip.
+        let mut display = shared.lock().unwrap();
+        let win = display
+            .stack
+            .iter_mut()
+            .find(|w| (w.owner, w.id) == key)
+            .ok_or_else(|| io::Error::other("Direct window disappeared during flip"))?;
+        win.changes = Some(Changes::from_frame(&frame));
+        win.frame = Some(frame);
+        // Eligibility required a sole window. No other live GPU snapshots
+        // can be added while the display thread owns this submission.
+        self.cache.clear();
+        self.cache.insert(key, snapshot);
+        Ok(Ok(()))
+    }
+
     // Only the display thread maps SSBOs. Keep ownership of the snapshot
     // independent of the caller's window ID and of future submissions.
     fn download(&mut self, key: (u32, u32), frame: &Arc<WindowFrame>) -> io::Result<()> {
         if frame.pixels.get().is_some() {
             return Ok(());
         }
+        self.check_gpu()?;
         let entry = self
             .cache
             .get_mut(&key)
@@ -160,6 +263,9 @@ impl Renderer {
         let mut pixels = vec![0; frame.len];
         if unsafe { x12_comp_snapshot(entry.buffer, pixels.as_mut_ptr(), pixels.len()) } == 0 {
             return Err(io::Error::other("EGL window readback failed"));
+        }
+        if unsafe { x12_comp_fault(self.ctx.as_ptr()) } != 0 {
+            return Err(io::Error::other("GPU lost during snapshot readback"));
         }
         entry.transparent = transparent_pixel(&pixels);
         #[cfg(test)]
@@ -350,6 +456,7 @@ impl Renderer {
         Some(Self {
             cache: BTreeMap::new(),
             cache_limit: CACHE_BYTES,
+            profile: std::env::var("X12_EGL_PROFILE").as_deref() == Ok("1"),
             ctx,
             _device: device,
         })
@@ -556,7 +663,9 @@ pub(crate) struct Scene {
 
 impl Display {
     pub(crate) fn egl_scene(&mut self, force: bool) -> Option<Scene> {
-        if self.overlay.is_some() || self.output.is_some_and(|(_, n, d)| n != d) {
+        if self.overlay.is_some()
+            || self.layout.is_none() && self.output.is_some_and(|(_, n, d)| n != d)
+        {
             return None;
         }
         for win in &self.stack {
@@ -579,7 +688,7 @@ impl Display {
                 }
             }
         }
-        let size = self.native();
+        let size = self.scene_size();
         let mut rects = self
             .take_damage(force)
             .unwrap_or_else(|| vec![[0, 0, size.width, size.height]]);
@@ -622,6 +731,10 @@ impl Display {
     }
 }
 
+// Success means the replacement flip has completed. A definite rejection
+// can recover the packed scene. An uncertain flip must stop the loop.
+pub(crate) type SubmitPage<'a> = &'a mut dyn FnMut(&File, u32, Option<&File>) -> io::Result<bool>;
+
 impl Scene {
     // Run without the display lock. A failed draw must replay these exact
     // frames, since later submissions have separate completion records.
@@ -630,6 +743,7 @@ impl Scene {
         renderer: &mut Option<Renderer>,
         pending: Option<Import>,
         shared: &crate::Shared,
+        submit: Option<SubmitPage<'_>>,
     ) -> io::Result<Vec<(u32, u32, u32, Vec<u32>)>> {
         let (w, h) = (self.size.width, self.size.height);
         if self.rects.is_empty() {
@@ -639,7 +753,11 @@ impl Scene {
             return Ok(Vec::new());
         }
         let total: usize = self.rects.iter().map(|r| (r[2] * r[3]) as usize).sum();
-        let mut out = vec![0; total];
+        let mut out = if submit.is_some() {
+            Vec::new()
+        } else {
+            vec![0; total]
+        };
         let mut layers: Vec<_> = self
             .windows
             .iter()
@@ -676,7 +794,17 @@ impl Scene {
                     layers[i].texture = texture;
                     Some((job, texture, i))
                 });
+            let profile = r.profile && submit.is_some();
+            let mark = || {
+                if profile {
+                    unsafe { x12_comp_time_ns() }
+                } else {
+                    0
+                }
+            };
+            let prepare = mark();
             r.prepare(&self.windows, &mut layers);
+            let draw = mark();
             let mut immediate = None;
             let mut replacement = 0;
             if let Some((_, _, i)) = &imported {
@@ -706,11 +834,20 @@ impl Scene {
                     self.rects.as_ptr(),
                     self.rects.len(),
                     total,
-                    out.as_mut_ptr(),
+                    if submit.is_some() {
+                        std::ptr::null_mut()
+                    } else {
+                        out.as_mut_ptr()
+                    },
                     layers.as_ptr(),
                     layers.len(),
                 )
             };
+            let export = mark();
+            let importing = imported.is_some();
+            if let Err(err) = r.check_gpu() {
+                return self.gpu_failure(renderer, shared, importing, err);
+            }
             if let Some((job, texture, i)) = imported {
                 unsafe { glDeleteTextures(1, &texture) };
                 if ok != 0 {
@@ -756,6 +893,39 @@ impl Scene {
                     r.uploaded_bytes(),
                     total
                 );
+                if let Some(submit) = submit {
+                    let mut pitch = 0;
+                    let mut right_fd = -1;
+                    let fd = unsafe { x12_comp_export(r.ctx.as_ptr(), &mut pitch, &mut right_fd) };
+                    let right = (right_fd >= 0).then(|| unsafe { File::from_raw_fd(right_fd) });
+                    // Take ownership before checking for a late reset.
+                    let page = (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) });
+                    if let Err(err) = r.check_gpu() {
+                        return self.gpu_failure(renderer, shared, importing, err);
+                    }
+                    if let Some(page) = page {
+                        let ready = mark();
+                        if submit(&page, pitch, right.as_ref())? {
+                            // Emit after the callback so logging cannot delay this commit.
+                            if profile {
+                                eprintln!("EGL profile layers={} prepare_ns={prepare} draw_ns={draw} export_ns={export} ready_ns={ready}", layers.len());
+                            }
+                            return Ok(Vec::new());
+                        }
+                    }
+                    r.check_gpu()?;
+                    // The CPU buffers may be arbitrarily stale. Recover the
+                    // complete accepted image, even for a one-pixel patch.
+                    out.resize(w as usize * h as usize, 0);
+                    if unsafe {
+                        x12_comp_recover_output(r.ctx.as_ptr(), out.as_mut_ptr(), out.len())
+                    } == 0
+                    {
+                        return Err(io::Error::other("EGL output recovery failed"));
+                    }
+                    r.check_gpu()?;
+                    return Ok(vec![(0, 0, w, out)]);
+                }
                 // Reuse the readback buffer for a single rectangle.
                 if let &[[x, y, width, _]] = self.rects.as_slice() {
                     return Ok(vec![(x, y, width, out)]);
@@ -777,6 +947,33 @@ impl Scene {
             r.clear_cache()?;
             *renderer = None;
         }
+        Ok(self.cpu_replay(out))
+    }
+
+    // Only before submission. A failed flip may still own the page.
+    fn gpu_failure(
+        &self,
+        renderer: &mut Option<Renderer>,
+        shared: &crate::Shared,
+        importing: bool,
+        err: io::Error,
+    ) -> io::Result<Vec<(u32, u32, u32, Vec<u32>)>> {
+        if importing
+            || self
+                .windows
+                .iter()
+                .any(|win| win.frame.pixels.get().is_none())
+        {
+            return Err(err);
+        }
+        eprintln!("{err}, disabling EGL and redrawing CPU snapshots");
+        shared.lock().unwrap().egl_import = false;
+        *renderer = None;
+        Ok(self.cpu_replay(Vec::new()))
+    }
+
+    fn cpu_replay(&self, mut out: Vec<u32>) -> Vec<(u32, u32, u32, Vec<u32>)> {
+        let (w, h) = (self.size.width, self.size.height);
         out.resize(w as usize * h as usize, 0);
         out.fill(0);
         for win in &self.windows {
@@ -789,13 +986,13 @@ impl Scene {
                 }
             }
         }
-        Ok(vec![(0, 0, w, out)])
+        vec![(0, 0, w, out)]
     }
 
     #[cfg(test)]
     fn full_pixels(&self, renderer: &mut Option<Renderer>) -> Vec<u32> {
         assert_eq!(self.rects, [[0, 0, self.size.width, self.size.height]]);
-        self.draw_patches(renderer, None, &crate::Shared::default())
+        self.draw_patches(renderer, None, &crate::Shared::default(), None)
             .unwrap()
             .pop()
             .unwrap()
@@ -806,6 +1003,44 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_failure_only_replays_complete_cpu_snapshots() {
+        let shared = crate::Shared::default();
+        shared.lock().unwrap().egl_import = true;
+        let mut d = Display::default();
+        d.size = Size {
+            width: 3,
+            height: 2,
+        };
+        d.insert_window(1, 1, 1, 0, 2, 2).unwrap();
+        let image = crate::Image {
+            id: 1,
+            w: 2,
+            h: 2,
+            pixels: vec![1, 2, 3, 4],
+        };
+        d.execute(1, 8, &[1, 1], Some(&image)).unwrap();
+        let mut scene = d.egl_scene(true).unwrap();
+        scene.rects = vec![[1, 0, 1, 1]];
+        let fail = |s: &Scene, importing| {
+            s.gpu_failure(
+                &mut None,
+                &shared,
+                importing,
+                io::ErrorKind::TimedOut.into(),
+            )
+        };
+        assert!(fail(&scene, true).is_err());
+        assert!(shared.lock().unwrap().egl_import);
+        assert_eq!(fail(&scene, false).unwrap(), vec![(0, 0, 3, d.desktop())]);
+        assert!(!shared.lock().unwrap().egl_import);
+        scene.windows[0].frame = Arc::new(WindowFrame {
+            len: 4,
+            pixels: Default::default(),
+        });
+        assert!(fail(&scene, false).is_err());
+    }
 
     #[test]
     fn fragmented_updates_discard_the_baseline() {
@@ -916,7 +1151,7 @@ mod tests {
             let scene = d.egl_scene(false).unwrap();
             assert_eq!(scene.rects, expected);
             let patches = scene
-                .draw_patches(renderer, None, &crate::Shared::default())
+                .draw_patches(renderer, None, &crate::Shared::default(), None)
                 .unwrap();
             assert!(renderer.is_some());
             assert_eq!(patches.len(), expected.len());
@@ -1100,6 +1335,319 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+fn verify_scanout_pages(node: &std::ffi::OsStr) {
+    use std::os::unix::fs::MetadataExt;
+    let device = File::options().read(true).write(true).open(node).unwrap();
+    let mut r = Renderer::open(Some(device)).expect("physical GLES renderer");
+    let mut d = Display::default();
+    // Exercise padding at the right edge and workgroups crossing both edges.
+    d.size = Size {
+        width: 641,
+        height: 401,
+    };
+    assert!(r.enable_output(d.size, false));
+    let mut renderer = Some(r);
+    d.track_damage();
+    let mut bg = crate::Image {
+        id: 1,
+        w: 641,
+        h: 401,
+        pixels: (0..641 * 401).map(|n| (n * 53) & 0xffffff).collect(),
+    };
+    let fg = crate::Image {
+        id: 1,
+        w: 47,
+        h: 31,
+        pixels: vec![0x8042cafe; 47 * 31],
+    };
+    #[cfg(feature = "kms")]
+    let card = std::env::var_os("X12_EGL_TEST_CARD")
+        .map(|path| File::options().read(true).write(true).open(path).unwrap());
+    #[cfg(feature = "kms")]
+    let mut page_pitch = 0;
+    let mut pages = Vec::new();
+    let mut checked = 0;
+    for step in 0..7 {
+        match step {
+            0 => (), // An empty desktop must also be initialized.
+            1 => {
+                d.insert_window(1, 1, 0, 0, 641, 401).unwrap();
+                d.execute(1, 8, &[1, 1], Some(&bg)).unwrap();
+            }
+            2 => {
+                d.insert_window(2, 1, -3, 16, 47, 31).unwrap();
+                d.execute(2, 8, &[1, 1], Some(&fg)).unwrap();
+            }
+            3 => {
+                bg.pixels[18 * 641 + 4] ^= 0xffffff;
+                bg.pixels[641 * 401 - 1] ^= 0xffffff;
+                d.execute(1, 8, &[1, 1], Some(&bg)).unwrap();
+            }
+            4 => d.disconnect(2),
+            _ => {
+                bg.pixels[step] ^= 0xffffff;
+                d.execute(1, 8, &[1, 1], Some(&bg)).unwrap();
+            }
+        }
+        let expected = d.desktop();
+        let scene = d.egl_scene(false).unwrap();
+        let mut submit = |file: &File, pitch: u32, _: Option<&File>| -> io::Result<bool> {
+            checked += 1;
+            #[cfg(feature = "kms")]
+            {
+                page_pitch = pitch;
+            }
+            #[cfg(feature = "kms")]
+            if let Some(card) = &card {
+                extern "C" {
+                    fn x12_kms_check_page(card: i32, dma: i32, w: u32, h: u32, pitch: u32) -> i32;
+                }
+                let register = |stride| unsafe {
+                    x12_kms_check_page(card.as_raw_fd(), file.as_raw_fd(), 641, 401, stride)
+                };
+                assert_eq!(register(640 * 4), 22); // EINVAL before import
+                let status = register(pitch);
+                if status != 0 {
+                    return Err(io::Error::from_raw_os_error(status));
+                }
+                eprintln!("KMS registered and removed page {step} pitch={pitch}");
+            }
+            let index = step % 2;
+            let inode = file.metadata()?.ino();
+            if step < 2 {
+                pages.push(file.try_clone()?);
+                if step == 1 {
+                    assert_ne!(inode, pages[0].metadata()?.ino());
+                }
+            }
+            assert_eq!(inode, pages[index].metadata()?.ino());
+            let actual = std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../tests/egl-output.py"
+                ))
+                .args(["641", "401", &pitch.to_string()])
+                .stdin(file.try_clone()?)
+                .stderr(std::process::Stdio::inherit())
+                .output()?;
+            assert!(actual.status.success());
+            assert_eq!(actual.stdout.len(), expected.len() * 4);
+            for (i, (a, b)) in actual.stdout.chunks_exact(4).zip(&expected).enumerate() {
+                assert_eq!(a, (b | 0xff000000).to_le_bytes(), "step {step} pixel {i}");
+            }
+            // Simulate a definite rejection on the last single-pixel edit.
+            Ok(step != 6)
+        };
+        let patches = scene
+            .draw_patches(
+                &mut renderer,
+                None,
+                &crate::Shared::default(),
+                Some(&mut submit),
+            )
+            .unwrap();
+        if step == 6 {
+            assert_eq!(patches.len(), 1);
+            assert!(patches[0].3 == expected);
+        } else {
+            assert!(patches.is_empty());
+        }
+        assert!(renderer.is_some());
+    }
+    assert_eq!(checked, 7);
+
+    #[cfg(feature = "kms")]
+    {
+        // Real i915 DMA-BUF, simulated flip outcomes. Use an unrelated
+        // ordinary frame to catch restoration of stale client pixels.
+        let shared = crate::Shared::default();
+        let baseline = crate::Image {
+            id: 1,
+            w: 641,
+            h: 401,
+            pixels: vec![0x776655; 641 * 401],
+        };
+        {
+            let mut display = shared.lock().unwrap();
+            display.set_output(d.size, 1, 1).unwrap();
+            display.prime_i915 = true;
+            display.insert_window(1, 1, 0, 0, 641, 401).unwrap();
+            display.execute(1, 8, &[1, 1], Some(&baseline)).unwrap();
+        }
+        crate::prime::check(&pages[0], 641, 401, page_pitch, true).unwrap();
+        let r = renderer.as_mut().unwrap();
+        r.direct(&shared, (1, 1), &pages[0], page_pitch, || Ok(Ok(())))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            r.direct(&shared, (1, 1), &pages[1], page_pitch, || Ok(Err(1)))
+                .unwrap(),
+            Err(1)
+        );
+        if std::env::var_os("X12_EGL_TEST_SNAPSHOT").is_some() {
+            let saved = &r.cache[&(1, 1)];
+            let mut captured = vec![0u32; bg.pixels.len()];
+            assert_ne!(
+                unsafe { x12_comp_snapshot(saved.buffer, captured.as_mut_ptr(), captured.len()) },
+                0
+            );
+            for (i, (actual, expected)) in captured.iter().zip(&bg.pixels).enumerate() {
+                assert_eq!(
+                    actual,
+                    expected,
+                    "direct snapshot pixel ({}, {})",
+                    i % 641,
+                    i / 641
+                );
+            }
+            eprintln!("PASS: independent GPU snapshot readback before overlay");
+        }
+        let mut display = shared.lock().unwrap();
+        display.insert_window(2, 1, -3, 16, 47, 31).unwrap();
+        display.execute(2, 8, &[1, 1], Some(&fg)).unwrap();
+        assert!(!display.prime_target(1, 1));
+        d.insert_window(2, 1, -3, 16, 47, 31).unwrap();
+        d.execute(2, 8, &[1, 1], Some(&fg)).unwrap();
+        let actual = display.egl_scene(true).unwrap().full_pixels(&mut renderer);
+        let expected = d.desktop();
+        assert_eq!(actual.len(), expected.len());
+        for (i, (actual, expected)) in actual.iter().zip(&expected).enumerate() {
+            assert_eq!(
+                actual,
+                expected,
+                "direct overlay pixel ({}, {})",
+                i % 641,
+                i / 641
+            );
+        }
+        display.disconnect(2);
+        let actual = display.egl_scene(true).unwrap().full_pixels(&mut renderer);
+        assert_eq!(actual.len(), bg.pixels.len());
+        for (i, (actual, expected)) in actual.iter().zip(&bg.pixels).enumerate() {
+            assert_eq!(
+                actual,
+                expected,
+                "direct exposure pixel ({}, {})",
+                i % 641,
+                i / 641
+            );
+        }
+        assert!(display.stack[0]
+            .frame
+            .as_ref()
+            .unwrap()
+            .pixels
+            .get()
+            .is_none());
+        assert!(renderer.is_some());
+        eprintln!("PASS: retained direct XRGB, rejected replacement, overlay and exposure (simulated flips)");
+        // Keep the same GPU-only source while clipping, expanding and
+        // restoring the output. Verify the exported pages independently.
+        for (width, height) in [(640u32, 400u32), (1366, 768), (641, 401)] {
+            eprintln!("Testing GPU resize {width}x{height}");
+            let size = Size { width, height };
+            assert!(renderer.as_mut().unwrap().enable_output(size, false));
+            display.resize_output(size);
+            let scene = display.egl_scene(false).unwrap();
+            assert_eq!(scene.rects, [[0, 0, width, height]]);
+            let mut checked = false;
+            let mut verify = |file: &File, pitch: u32, _: Option<&File>| -> io::Result<bool> {
+                if let Some(card) = &card {
+                    extern "C" {
+                        fn x12_kms_check_page(
+                            card: i32,
+                            dma: i32,
+                            w: u32,
+                            h: u32,
+                            pitch: u32,
+                        ) -> i32;
+                    }
+                    assert_eq!(
+                        unsafe {
+                            x12_kms_check_page(
+                                card.as_raw_fd(),
+                                file.as_raw_fd(),
+                                width,
+                                height,
+                                pitch,
+                            )
+                        },
+                        0
+                    );
+                    eprintln!("KMS registered and removed resized {width}x{height} pitch={pitch}");
+                }
+                let actual = std::process::Command::new("python3")
+                    .arg(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../tests/egl-output.py"
+                    ))
+                    .args([width.to_string(), height.to_string(), pitch.to_string()])
+                    .stdin(file.try_clone()?)
+                    .stderr(std::process::Stdio::inherit())
+                    .output()?;
+                assert!(actual.status.success());
+                assert_eq!(actual.stdout.len(), (width * height * 4) as usize);
+                for (i, pixel) in actual.stdout.chunks_exact(4).enumerate() {
+                    let (x, y) = (i % width as usize, i / width as usize);
+                    let expected = if x < 641 && y < 401 {
+                        bg.pixels[y * 641 + x]
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        pixel,
+                        (expected | 0xff000000).to_le_bytes(),
+                        "output pixel {i}"
+                    );
+                }
+                checked = true;
+                Ok(true)
+            };
+            let patches = scene
+                .draw_patches(
+                    &mut renderer,
+                    None,
+                    &crate::Shared::default(),
+                    Some(&mut verify),
+                )
+                .unwrap();
+            assert!(checked && patches.is_empty());
+            assert!(display.stack[0]
+                .frame
+                .as_ref()
+                .unwrap()
+                .pixels
+                .get()
+                .is_none());
+            eprintln!("PASS: resized GPU output {width}x{height}, retained window, no modeset");
+        }
+    }
+
+    // An uncertain completion must abort without retry or CPU recovery.
+    let mut attempts = 0;
+    let mut timeout = |_: &File, _: u32, _: Option<&File>| -> io::Result<bool> {
+        attempts += 1;
+        Err(io::ErrorKind::TimedOut.into())
+    };
+    let error = d
+        .egl_scene(true)
+        .unwrap()
+        .draw_patches(
+            &mut renderer,
+            None,
+            &crate::Shared::default(),
+            Some(&mut timeout),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert_eq!(attempts, 1);
+    eprintln!("PASS: simulated flip timeout propagated after one submission");
+    eprintln!(
+        "PASS: two GBM pages, 7 frames at 641x401 and simulated rejection recovery (no KMS flip)"
+    );
+}
+
 #[test]
 fn egl_socket_output() {
     // The Python parent owns the temporary directory and stops the display
@@ -1115,6 +1663,10 @@ fn egl_socket_output() {
             None,
         )
         .unwrap();
+        return;
+    }
+    if let Some(node) = std::env::var_os("X12_EGL_TEST_SCANOUT") {
+        verify_scanout_pages(&node);
         return;
     }
     let status = std::process::Command::new("python3")

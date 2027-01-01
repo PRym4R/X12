@@ -2,35 +2,86 @@
 
 ## Development sequence
 
-**Current work: stage 4a, GPU buffer transport.** Core 36 combines
+**In progress: hardware measurements and GPU composition (steps 19–20).** Core 36 combines
 producer and release fences. Core 37 separates asynchronous scanout
 completion from buffer release. Both passed the [VirtIO checks](DISPLAY.md#virtio-validation-results).
 Cores 38–40 retain session-local VirtIO buffers for repeated scanout.
 Core 41 adds opt-in EGL presentation. [Driver import and reuse](DISPLAY.md#physical-egl-validation)
-passed on Intel HD Graphics 405. Next, validate a GPU queue waiting on a
-KMS release fence before reusing storage on physical hardware. See the [design overview](DESIGN.md) for the
+passed on Intel HD Graphics 405. Live mode changes and single-output reconnect await physical validation. See the [design overview](DESIGN.md) for the
 current data paths and [quick start](QUICKSTART.md) for a first build.
 
 Stages describe dependencies, independently of release and wire versions.
 Unchecked items are proposed work. The existing Draft 0.2 profile stays
 compatible, including its 1:1 pixel mapping and synchronous upload replies.
 
-### Next ten priorities
+### Active priorities
+
+17. **Done for GPU composition.** The [SDL2 driver and test](SDL2.md#opengl-es-via-egl)
+    ran upstream `testgles2` unchanged on Intel HD Graphics 405. The native-fence
+    run passed with 56 retained imports, three distinct frames checked in
+    file output, simulated input and clean exit. Physical presentation of
+    this application and the earlier timeout with Xorg active remain open.
+18. **Done for explicit DMA-BUF presentation.** The [adapted SDL Vulkan client](SDL2.md#vulkan-with-explicit-dma-buf-export)
+    passed on Intel HD Graphics 405. X12 retained 23 imports and three
+    sampled colors matched exactly. Simulated input and clean exit passed.
+    Native X12 WSI for unmodified clients and physical scanout remain open.
+19. **In progress.** [Physical KMS timing](PERFORMANCE.md#intel-hd-graphics-405-physical-results)
+    passed on Intel at 1366×768. Serialized CPU, GPU and direct paths
+    flipped every fourth, second and first refresh respectively. Input
+    latency, missed deadlines, memory traffic and power remain open.
+20. **In progress.** The [first profiled comparison](PERFORMANCE.md#first-profiled-hardware-run)
+    reached 30.25 flips/s with one and two windows. Repeat the comparison,
+    isolate upload and client pacing costs and retest the 60 Hz target.
+
+### Deferred display work
+
+Steps 9–16 remain open. Resume them after the application work or when
+a real application needs one of these capabilities.
+
+9. Change each monitor's scale at runtime without closing client windows.
+10. Report all outputs, their geometry and scales to clients.
+11. Support different physical resolutions on adjacent displays.
+12. Allow arbitrary monitor positions in the desktop layout.
+13. Support 90°, 180° and 270° output rotation.
+14. Move stranded windows to a remaining display on disconnection.
+15. Schedule presentation independently for different refresh rates.
+16. Support hardware cursors across multiple displays.
+
+### Earlier milestones and outstanding hardware checks
 
 1. **Done.** Verify [GBM import, composition and reuse](DISPLAY.md#physical-egl-validation) on Intel HD Graphics 405.
-2. **In progress.** Explicit DMA-BUF reimport and [native fence handoff](DISPLAY.md#native-gpu-fence-handoff)
-   passed. Validate physical KMS retirement before GPU reuse.
-3. **In progress.** A GLES client renders directly into a shared DMA-BUF.
-   Cached sources stay on the GPU until CPU access. Remove composed
-   output readback on supported displays and verify fallback.
-4. Test hardware cursors and transitions between direct scanout and composition.
-5. Support live resolution changes.
-6. Handle monitor connection and removal.
-7. Support multiple simultaneous outputs.
-8. Test independent fractional scaling and window movement between outputs.
-9. Validate EGL and Vulkan presentation with real applications.
-10. Compare latency, missed refreshes, memory traffic and power on hardware
-    across GPU composition, direct scanout and software fallback.
+2. **Done.** Explicit DMA-BUF reimport and [native fence handoff](DISPLAY.md#native-gpu-fence-handoff)
+   passed. The compositor queued [physical KMS release waits](DISPLAY.md#experimental-egl-scanout)
+   before reusing output pages on i915.
+3. **Done.** A GLES client renders directly into a shared DMA-BUF.
+   Cached sources stay on the GPU until CPU access. The opt-in EGL output
+   passed seven physical KMS flips on i915 and [recovered via CPU output](DISPLAY.md#experimental-egl-scanout)
+   after a controlled framebuffer rejection.
+4. **Done.** The [KMS cursor sweep](DISPLAY.md#hardware-cursor) passed on i915.
+   ELAN1200 touchpad motion passed. A separate physical i915 test verified
+   [direct transitions](DISPLAY.md#intel-direct-scanout) and recovery across overlap.
+5. **Hardware checks pending.** [Live resolution changes](DISPLAY.md#live-kms-resolution-changes)
+   support the operator pipe. Inactive i915 buffer tests passed, including
+   simulated failures during restoration. The built-in panel advertises only
+   1366×768. Use a display with two supported modes to verify a
+   physical mode round trip, retained clients and VT restoration.
+6. **Hardware checks pending.** [Single-output reconnect](DISPLAY.md#single-output-kms-reconnect)
+   passed simulated disconnect and retry with inactive i915 buffers.
+   Verify physical unplug, offline updates and restoration on the same port.
+7. **Hardware checks pending.** Support multiple simultaneous outputs. [Connector selection](DISPLAY.md#single-output-kms-reconnect)
+   now targets one active port and rejects shared CRTCs. Verify selection
+   and [buffered mirroring](DISPLAY.md#buffered-kms-mirroring) on two real
+   displays. Four independent i915 buffers passed with simulated controllers.
+   [GPU mirroring](DISPLAY.md#gpu-mirroring) passed offscreen composition
+   and paired registration. Verify physical flips and release waits on both
+   outputs. [Extended desktop](DISPLAY.md#extended-desktop) supports two
+   equal modes side by side. Intel verified both GPU pages offscreen. Verify
+   window movement on physical displays.
+8. **Hardware checks pending.** [Independent panel scales](DISPLAY.md#independent-panel-scales)
+   support fixed ratios on two equal physical modes. Logical input, damage
+   and cross-panel drag tests passed. Intel verified both GPU pages at
+   100/150% offscreen. Verify movement on two physical screens. Per-panel protocol reporting and
+   live reconfiguration remain open.
 
 Keep CPU rendering as a fallback and pixel reference. Defer further 4K
 full-frame tuning until profiling identifies a user-visible bottleneck.
@@ -139,7 +190,7 @@ remain unverified. A checked item covers only its stated test.
 - [x] Negotiate [retained VirtIO buffers](../protocol/draft-0.2.md#retained-virtio-scanout-core-38-through-40)
   in Rust and C. Test descriptor-free resubmission after closing the original
   descriptor, ID reuse, alias rejection and late release in the guest.
-- [ ] Handle hardware cursor planes and preserve the latest direct frame
+- [x] Handle hardware cursor planes and preserve the latest direct frame
   across overlap without requiring a client-maintained fallback snapshot.
 - [x] Verify EGLImage sharing and framebuffer blit with Mesa software rendering
   in the [standalone EGL probe](DISPLAY.md#egl-rendering-probe).
@@ -179,6 +230,11 @@ remain unverified. A checked item covers only its stated test.
   pixels and check reuse and disconnect on Intel HD Graphics 405.
 - [x] Defer CPU snapshots of cached imported windows. Verify reuse,
   private reads, partial edits, scratch storage and software fallback.
+- [x] Verify alternating GBM output pages against CPU pixels, KMS registration
+  and recovery after a simulated rejection. See [EGL output](DISPLAY.md#experimental-egl-scanout).
+- [x] Confirm seven physical PRIME flips against active CRTC framebuffer IDs
+  on Intel HD Graphics 405 at 1366×768.
+- [x] Verify physical fallback after a rejected GPU submission.
 - [ ] Import GPU-exported DMA-BUFs into a rendering device without a CPU
   copy. Negotiate supported formats and modifiers and retain the buffer
   until the device finishes reading it.
@@ -193,7 +249,7 @@ remain unverified. A checked item covers only its stated test.
 - [x] Run the combined VirtIO test with VGEM.
 - [x] Verify EGL native fence handoff through a DRM syncobj and queued
   GPU reuse on Intel HD Graphics 405. Check pending and completed states.
-- [ ] Validate a physical KMS replacement OUT_FENCE with a GPU queue
+- [x] Validate a physical KMS replacement OUT_FENCE with a GPU queue
   waiting before reusing retired storage on an isolated output.
 - [ ] Validate EGL and Vulkan WSI separately with real clients.
 
@@ -404,6 +460,16 @@ uses `wm none` to disable both built-in and external window management.
   screenshots and remote sessions. Restore prior color state on VT release.
 - [ ] Compare direct scanout and shared GPU buffers against the software
   path. Keep pixel transport available for remote clients.
+
+## Deferred hardware investigations
+
+- [ ] Investigate [intermittent Intel HD 405 timeouts and zero pixels](DISPLAY.md#intermittent-intel-output-errors)
+  after a new output timeout on tty7 during the mirror test. See the
+  [fence observations](DISPLAY.md#extended-desktop). The cause remains unknown. The latest text VT checks
+  passed 6/6 render-only runs and 6/6 runs with card0 registration.
+  Preserve the failing log before repeating. Record the active VT, driver
+  and kernel versions, failing stage, native fence status and any i915
+  reset events. Compare equivalent workloads without extra snapshot reads.
 
 ## Longer-term goals
 

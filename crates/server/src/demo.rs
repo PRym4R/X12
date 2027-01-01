@@ -10,6 +10,47 @@ use std::{
     time::Instant,
 };
 
+#[cfg(feature = "kms")]
+const MODE_REQUEST: u16 = u16::MAX - 2;
+
+#[cfg(feature = "kms")]
+fn parse_mode(text: &str) -> Option<(u16, i32)> {
+    let (width, height) = text.trim().split_once('x')?;
+    let width = width.parse::<u16>().ok()?;
+    let height = height.parse::<u16>().ok()?;
+    ((640..=4096).contains(&width) && (400..=2160).contains(&height))
+        .then_some((width, height.into()))
+}
+
+#[cfg(all(test, feature = "kms"))]
+#[test]
+fn mode_limits_and_live_geometry() {
+    assert_eq!(parse_mode("640x400"), Some((640, 400)));
+    assert_eq!(parse_mode("4096x2160"), Some((4096, 2160)));
+    for bad in [
+        "0x0",
+        "640x399",
+        "4097x768",
+        "800x600x32",
+        "65536x800",
+        "800x-1",
+    ] {
+        assert!(parse_mode(bad).is_none());
+    }
+    let mut d = super::display::Display::default();
+    d.output = Some((d.size, 3, 2));
+    d.resize_output(super::display::Size {
+        width: 1200,
+        height: 900,
+    });
+    assert_eq!((d.size.width, d.size.height), (800, 600));
+    assert_eq!(
+        d.execute(1, x12_wire::GET_OUTPUT, &[], None).unwrap(),
+        [1200, 900, 3, 2]
+    );
+    assert!(d.take_damage(false).is_none());
+}
+
 pub fn run(mode: &str) -> io::Result<()> {
     if std::process::id() != 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -70,18 +111,95 @@ pub fn render(
     #[cfg(feature = "kms")]
     let (prime_tx, prime_rx) = mpsc::sync_channel::<super::prime::Request>(1);
     let bundled = dir.is_none();
-    #[cfg(feature = "egl")]
-    let mut compositor = if bundled {
-        None
-    } else {
-        super::display::compositor::Renderer::configured()
-    };
+    #[cfg(feature = "kms")]
+    let cursor_mode = std::env::var("X12_KMS_CURSOR").unwrap_or_default();
+    #[cfg(feature = "kms")]
+    let mut hw_cursor = !bundled
+        && matches!(&fb, super::output::Output::Kms(_))
+        && ((cursor_mode == "1" && mouse_path.is_some())
+            || (cursor_mode == "check"
+                && mouse_path.is_none()
+                && std::env::var("X12_KMS_VERIFY_FLIPS").as_deref() == Ok("1")));
+    #[cfg(not(feature = "kms"))]
+    let hw_cursor = false;
+    #[cfg(feature = "kms")]
+    let sprite = cursor_sprite();
+    #[cfg(feature = "kms")]
+    let mut cursor_check = hw_cursor && cursor_mode == "check";
+    #[cfg(not(feature = "kms"))]
+    let cursor_check = false;
     let (lw, lh) = if bundled { (640, 400) } else { (w, h) };
     shared.lock().unwrap().size = super::display::Size {
         width: lw as u32,
         height: lh as u32,
     };
     shared.lock().unwrap().decorated = bundled;
+    if !bundled {
+        shared
+            .lock()
+            .unwrap()
+            .configure_output(super::display::Size {
+                width: w as u32,
+                height: h as u32,
+            })?;
+        #[cfg(feature = "kms")]
+        if let Some(ratio) = std::env::var_os("X12_RIGHT_SCALE") {
+            if !matches!(&fb, super::output::Output::Kms(card) if matches!(card.pair,Some(super::output::kms::Pair::Right(_))))
+            {
+                return Err(io::Error::other("X12_RIGHT_SCALE requires --right"));
+            }
+            shared
+                .lock()
+                .unwrap()
+                .configure_pair(&ratio.to_string_lossy())?;
+        }
+    }
+    let layout = shared.lock().unwrap().layout;
+    #[cfg(feature = "egl")]
+    let mut compositor = if bundled {
+        None
+    } else {
+        super::display::compositor::Renderer::configured()
+    };
+    #[cfg(all(feature = "egl", feature = "kms"))]
+    let release_wait = std::env::var("X12_EGL_RELEASE_WAIT").as_deref() == Ok("1");
+    #[cfg(all(feature = "egl", feature = "kms"))]
+    let gpu_pair = matches!(&fb, super::output::Output::Kms(card) if card.pair.is_some())
+        && std::env::var("X12_EGL_SCANOUT").as_deref() == Ok("1");
+    #[cfg(all(feature = "egl", feature = "kms"))]
+    let mut scanout = {
+        let requested = std::env::var("X12_EGL_SCANOUT").as_deref() == Ok("1");
+        let extended = matches!(&fb, super::output::Output::Kms(card)
+            if matches!(card.pair, Some(super::output::kms::Pair::Right(_))));
+        let enabled = requested
+            && matches!(&fb, super::output::Output::Kms(_))
+            && (mouse_path.is_none() || hw_cursor)
+            && std::env::var("X12_PRIME").as_deref() != Ok("virtio")
+            && compositor.as_mut().is_some_and(|r| {
+                r.enable_output(
+                    super::display::Size {
+                        width: w as u32,
+                        height: h as u32,
+                    },
+                    extended,
+                ) && layout
+                    .is_none_or(|l| r.configure_layout(shared.lock().unwrap().scene_size(), l))
+            });
+        if gpu_pair && !enabled {
+            return Err(io::Error::other("Dual GPU output initialization failed"));
+        }
+        if requested {
+            eprintln!("X12 EGL scanout enabled={enabled}");
+        }
+        enabled
+    };
+    #[cfg(all(feature = "egl", not(feature = "kms")))]
+    let scanout = false;
+    #[cfg(all(feature = "kms", feature = "egl"))]
+    let prime_i915 = scanout
+        && mouse_path.is_none()
+        && keyboard_path.is_none()
+        && std::env::var("X12_PRIME").as_deref() == Ok("i915");
     let mut decor = if bundled {
         super::display::decor::Renderer::start("/decor").ok()
     } else {
@@ -109,13 +227,6 @@ pub fn render(
 
     let editor = bundled && std::env::var_os("x12editor").is_some();
     if let Some(path) = dir {
-        shared
-            .lock()
-            .unwrap()
-            .configure_output(super::display::Size {
-                width: w as u32,
-                height: h as u32,
-            })?;
         #[cfg(feature = "kms")]
         if let super::output::Output::Kms(card) = &mut fb {
             shared.lock().unwrap().kms_feedback = true;
@@ -126,6 +237,12 @@ pub fn render(
                 let capable = card.release_capable();
                 let mut d = shared.lock().unwrap();
                 d.prime_syncobj = capable;
+                d.prime = Some(prime_tx.clone());
+            }
+            #[cfg(feature = "egl")]
+            if prime_i915 {
+                let mut d = shared.lock().unwrap();
+                d.prime_i915 = true;
                 d.prime = Some(prime_tx);
             }
         }
@@ -147,6 +264,17 @@ pub fn render(
             let repaint = tx.clone();
             std::thread::spawn(move || {
                 for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+                    #[cfg(feature = "kms")]
+                    if let Some(mode) = line.strip_prefix("mode ") {
+                        if let Some((width, height)) = parse_mode(mode) {
+                            if repaint.send((MODE_REQUEST, width, height)).is_err() {
+                                break;
+                            }
+                        } else {
+                            eprintln!("Invalid mode");
+                        }
+                        continue;
+                    }
                     let Some(ratio) = line.strip_prefix("scale ") else {
                         continue;
                     };
@@ -269,12 +397,45 @@ pub fn render(
     let mut samples = [0; 2];
     let origin = (h - vh) / 2 * stride + (w - vw) / 2 * (bpp / 8);
     let columns: Vec<_> = (0..vw).map(|col| col * lw / vw).collect();
+    #[cfg(feature = "kms")]
+    let (mut w, mut h, mut stride, mut lw, mut lh, mut vw, mut vh, mut columns) =
+        (w, h, stride, lw, lh, vw, vh, columns);
     eprintln!("X12 ready");
     #[cfg(feature = "kms")]
     let mut direct: Option<super::prime::Scanout> = None;
     #[cfg(feature = "kms")]
     let mut request: Option<super::prime::Request> = None;
+    #[cfg(feature = "kms")]
+    let monitor = matches!(fb, super::output::Output::Kms(_));
+    #[cfg(not(feature = "kms"))]
+    let monitor = false;
+    #[cfg(feature = "kms")]
+    let mut probe = Instant::now();
+    #[cfg(feature = "kms")]
+    let mut connected = true;
+    #[cfg(not(feature = "kms"))]
+    let connected = true;
     loop {
+        let vt_active = console.as_ref().is_none_or(|c| c.active);
+        #[cfg(feature = "kms")]
+        if vt_active && monitor && Instant::now() >= probe {
+            if let super::output::Output::Kms(card) = &mut fb {
+                let online = card.connected()?;
+                if connected != online {
+                    connected = online;
+                    full = true;
+                    if !connected {
+                        // The synchronous CRTC disable retired the current page.
+                        if let Some(old) = direct.take() {
+                            old.release(&shared, 3);
+                        }
+                        shared.lock().unwrap().cancel_drag();
+                    }
+                }
+            }
+            probe = Instant::now() + std::time::Duration::from_millis(500);
+        }
+        let active = vt_active && connected;
         let pos = (x as usize, y as usize);
         #[cfg(feature = "kms")]
         if direct.is_some() && repaint {
@@ -289,16 +450,48 @@ pub fn render(
             super::display::compositor::serve_reads(&shared, &mut compositor);
         }
         #[cfg(feature = "egl")]
-        if repaint && console.as_ref().is_some_and(|c| !c.active) {
+        if repaint && !active {
             if let Some(job) = shared.lock().unwrap().egl_pending.take() {
                 job.reject(3);
             }
         }
-        if console.as_ref().is_none_or(|c| c.active) && (full || repaint || pos != previous) {
+        if !connected {
+            // Keep accepted window contents but never acknowledge an invisible
+            // frame as presented. The next attachment repaints all windows.
+            let mut display = shared.lock().unwrap();
+            for pending in std::mem::take(&mut display.waiting) {
+                pending.finish(&display, false);
+            }
+            repaint = false;
+        }
+        #[cfg(feature = "kms")]
+        if active && hw_cursor && (full || pos != previous) {
+            if let super::output::Output::Kms(card) = &mut fb {
+                let visible = cursor_check || mouse.is_some();
+                if card.cursor(visible.then_some(&sprite), x, y)? {
+                    // Moving a separate plane leaves scene damage unchanged.
+                    previous = pos;
+                } else {
+                    hw_cursor = false;
+                    cursor_check = false;
+                    #[cfg(feature = "egl")]
+                    {
+                        scanout = false;
+                    }
+                    // The CPU staging image may predate several GPU flips.
+                    full = true;
+                }
+            }
+        }
+        if active && (full || repaint || pos != previous) {
             let start = Instant::now();
             let mut bands = Vec::new();
             let mut flips = Vec::new();
             let mut composed = false;
+            #[cfg(all(feature = "egl", feature = "kms"))]
+            let mut gpu_presented = false;
+            #[cfg(not(all(feature = "egl", feature = "kms")))]
+            let gpu_presented = false;
             if bundled && (full || repaint) {
                 if let Some(renderer) = decor.as_mut() {
                     if let Err(err) = renderer.refresh(&shared) {
@@ -329,7 +522,10 @@ pub fn render(
             if !bundled && (full || repaint) {
                 let mut display = shared.lock().unwrap();
                 #[cfg(feature = "egl")]
-                let gpu = compositor.as_ref().and_then(|_| display.egl_scene(full));
+                let gpu = compositor.as_ref().and_then(|_| {
+                    let force = full || (scanout && !display.waiting.is_empty());
+                    display.egl_scene(force)
+                });
                 #[cfg(feature = "egl")]
                 let use_gpu = gpu.is_some();
                 #[cfg(not(feature = "egl"))]
@@ -349,6 +545,15 @@ pub fn render(
                         renderer.clear_cache()?;
                     }
                 }
+                #[cfg(all(feature = "egl", feature = "kms"))]
+                if scanout && !use_gpu {
+                    if gpu_pair {
+                        return Err(io::Error::other("Scene incompatible with dual GPU output"));
+                    }
+                    scanout = false;
+                    full = true;
+                    eprintln!("X12 EGL scanout disabled: scene requires CPU composition");
+                }
                 // Reset damage and capture completions with the same scene.
                 let patches = if use_gpu { None } else { display.patches(full) };
                 if use_gpu || patches.is_some() {
@@ -356,12 +561,44 @@ pub fn render(
                 }
                 drop(display);
                 #[cfg(feature = "egl")]
-                let patches = gpu
-                    .map(|s| s.draw_patches(&mut compositor, pending, &shared))
-                    .transpose()?
-                    .or(patches);
+                let patches = if let Some(s) = gpu {
+                    #[cfg(feature = "kms")]
+                    let mut flip = |page: &File, pitch, right: Option<&File>| {
+                        let super::output::Output::Kms(card) = &mut fb else {
+                            return Ok(false);
+                        };
+                        gpu_presented = card.present_pages(page, pitch, right, release_wait)?;
+                        if gpu_pair && !gpu_presented {
+                            return Err(io::Error::other("Dual GPU output submission rejected"));
+                        }
+                        Ok(gpu_presented)
+                    };
+                    #[cfg(feature = "kms")]
+                    let submit: Option<
+                        super::display::compositor::SubmitPage<'_>,
+                    > = if scanout { Some(&mut flip) } else { None };
+                    #[cfg(not(feature = "kms"))]
+                    let submit = None;
+                    let result = s.draw_patches(&mut compositor, pending, &shared, submit)?;
+                    #[cfg(feature = "kms")]
+                    if scanout && !result.is_empty() {
+                        if gpu_pair {
+                            return Err(io::Error::other("Dual GPU output lost EGL composition"));
+                        }
+                        eprintln!("X12 EGL scanout disabled: using full CPU output");
+                        scanout = false;
+                        full = true;
+                    }
+                    Some(result)
+                } else {
+                    patches
+                };
                 if let Some(patches) = patches {
                     composed = true;
+                    let patches = match layout {
+                        Some(l) => l.project(patches),
+                        None => patches,
+                    };
                     apply_patches(&mut scene, stride, bpp / 8, patches, &mut bands);
                 } else {
                     full = true;
@@ -391,7 +628,7 @@ pub fn render(
                 }
             }
             // Restore only scanlines touched by the old or new sprite.
-            if full {
+            if full && !gpu_presented {
                 bands.push(0..scene.len());
             } else if pos != previous {
                 bands.extend(damage(previous.1, pos.1, vh, h, stride, lh));
@@ -400,7 +637,7 @@ pub fn render(
             for band in &bands {
                 bytes[band.clone()].copy_from_slice(&scene[band.clone()]);
             }
-            if bundled || mouse.is_some() {
+            if bundled || (mouse.is_some() && !hw_cursor) {
                 cursor(
                     &mut bytes[origin..],
                     stride,
@@ -410,10 +647,35 @@ pub fn render(
                     (lw, lh),
                 );
             }
-            let written = if bands.is_empty() && flips.is_empty() {
+            let written = if gpu_presented || (bands.is_empty() && flips.is_empty()) {
                 0
             } else {
-                fb.present(&bytes, bands)?
+                match fb.present(&bytes, bands) {
+                    Ok(count) => count,
+                    #[cfg(feature = "kms")]
+                    Err(err) if matches!(err.raw_os_error(), Some(19 | 22)) => {
+                        // A cable may be removed after the last idle poll.
+                        // Only recover a rejected commit after confirmed disable.
+                        let super::output::Output::Kms(card) = &mut fb else {
+                            return Err(err);
+                        };
+                        if card.connected()? {
+                            return Err(err);
+                        }
+                        connected = false;
+                        full = true;
+                        if let Some(old) = direct.take() {
+                            old.release(&shared, 3);
+                        }
+                        let mut display = shared.lock().unwrap();
+                        display.cancel_drag();
+                        for pending in flips {
+                            pending.finish(&display, false);
+                        }
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             // KMS present returns only after the page-flip callback. New
             // requests arriving during the wait belong to the next snapshot.
@@ -441,17 +703,35 @@ pub fn render(
         }
         #[cfg(feature = "kms")]
         if let Some(job) = request.take() {
-            let vt_active = console.as_ref().is_none_or(|c| c.active);
-            super::prime::dispatch(
-                job,
-                &shared,
-                &mut direct,
-                vt_active,
-                |file, pitch, release| match &mut fb {
+            #[cfg(feature = "egl")]
+            let key = (job.owner, job.window);
+            super::prime::dispatch(job, &shared, &mut direct, active, |file, pitch, release| {
+                match &mut fb {
+                    #[cfg(feature = "egl")]
+                    super::output::Output::Kms(card) if prime_i915 => {
+                        let Some(renderer) = compositor.as_mut().filter(|_| scanout) else {
+                            return Ok(Err(1));
+                        };
+                        let result = renderer.direct(&shared, key, file, pitch, || {
+                            if release_wait {
+                                Ok(if card.prime_wait(file, pitch)? {
+                                    Ok(())
+                                } else {
+                                    Err(1)
+                                })
+                            } else {
+                                card.prime(file, pitch, None)
+                            }
+                        })?;
+                        if result.is_ok() {
+                            eprintln!("KMS client direct i915 snapshot retained");
+                        }
+                        Ok(result)
+                    }
                     super::output::Output::Kms(card) => card.prime(file, pitch, release),
                     _ => Ok(Err(1)),
-                },
-            )?;
+                }
+            })?;
         }
         let mut events = Vec::new();
         if mouse.is_some() || keyboard.is_some() {
@@ -479,6 +759,24 @@ pub fn render(
                     events.push(event);
                 }
             }
+        } else if cursor_check && active {
+            // Diagnostic sweep on a real plane. No synthetic client input.
+            match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(event) => events.push(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    x = (x + 37) % lw as i32;
+                    y = (y + 19) % lh as i32;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if monitor && vt_active {
+            // Wake idle displays even when no clients are submitting frames.
+            #[cfg(feature = "kms")]
+            match rx.recv_timeout(probe.saturating_duration_since(Instant::now())) {
+                Ok(event) => events.push(event),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
         } else if let Ok(event) = rx.recv() {
             events.push(event);
         } else {
@@ -486,6 +784,59 @@ pub fn render(
         }
         // Consume the entire device batch before acknowledging a VT release.
         for (kind, code, v) in events.into_iter().chain(rx.try_iter().take(127)) {
+            #[cfg(feature = "kms")]
+            if kind == MODE_REQUEST {
+                let super::output::Output::Kms(card) = &mut fb else {
+                    eprintln!("Mode changes require KMS");
+                    continue;
+                };
+                let size = super::display::Size {
+                    width: code.into(),
+                    height: v as u32,
+                };
+                if !connected
+                    || console.as_ref().is_some_and(|c| !c.active)
+                    || direct.is_some()
+                    || request.is_some()
+                {
+                    eprintln!("KMS mode busy");
+                    continue;
+                }
+                if (w, h) == (size.width as usize, size.height as usize) {
+                    eprintln!("KMS mode unchanged {w}x{h}");
+                    continue;
+                }
+                let Some(pitch) = card.resize(size.width, size.height)? else {
+                    continue;
+                };
+                // Standalone KMS has no letterboxing. Invalidate both CPU
+                // pages, all old damage coordinates and the GPU output.
+                (w, h, stride) = (size.width as usize, size.height as usize, pitch);
+                (lw, lh, vw, vh) = (w, h, w, h);
+                columns = (0..w).collect();
+                x = x.clamp(0, w as i32 - 1);
+                y = y.clamp(0, h as i32 - 1);
+                previous = (x as usize, y as usize);
+                bytes = vec![0; stride * h];
+                scene = vec![0; stride * h];
+                #[cfg(feature = "egl")]
+                if scanout
+                    && !compositor
+                        .as_mut()
+                        .is_some_and(|r| r.enable_output(size, false))
+                {
+                    scanout = false;
+                    eprintln!("X12 EGL scanout disabled: new mode requires CPU output");
+                }
+                let mut d = shared.lock().unwrap();
+                d.resize_output(size);
+                if d.prime.is_some() && !d.prime_i915 {
+                    d.prime_syncobj = card.release_capable();
+                }
+                full = true;
+                eprintln!("KMS mode verified {w}x{h} stride={stride}");
+                continue;
+            }
             #[cfg(feature = "kms")]
             if (kind, code) == (u16::MAX, x12_wire::PRIME_FLIP) {
                 if let Ok(job) = prime_rx.try_recv() {
@@ -528,13 +879,20 @@ pub fn render(
                     if !c.handle(code)? {
                         return Ok(());
                     }
+                    #[cfg(feature = "kms")]
+                    if c.active {
+                        probe = Instant::now();
+                    }
                     if c.active && fb.resume()? != [w, h, bpp, stride] {
                         return Err(io::Error::other(
                             "Framebuffer mode changed during VT switch",
                         ));
                     }
                     #[cfg(feature = "kms")]
-                    if c.active && shared.lock().unwrap().prime.is_some() {
+                    if c.active && {
+                        let d = shared.lock().unwrap();
+                        d.prime.is_some() && !d.prime_i915
+                    } {
                         if let super::output::Output::Kms(card) = &mut fb {
                             let capable = card.release_capable();
                             shared.lock().unwrap().prime_syncobj = capable;
@@ -615,7 +973,10 @@ pub fn render(
                 (2, 0 | 1) => {
                     let old = (x, y);
                     if code == 0 {
-                        x = x.saturating_add(v).clamp(0, lw as i32 - 1)
+                        x = x.saturating_add(v).clamp(0, lw as i32 - 1);
+                        if let Some(l) = layout {
+                            y = l.cross_y(old.0 as u32, x as u32, y as u32) as i32;
+                        }
                     } else {
                         y = y.saturating_add(v).clamp(0, lh as i32 - 1)
                     }
@@ -901,6 +1262,38 @@ fn sparse_row_damage_is_pixel_aligned() {
         );
         assert_eq!(&scene[..8], &[0; 8]);
         assert_eq!(&scene[8 + 1920 * step..], &[0; 8]);
+    }
+}
+
+#[cfg(feature = "kms")]
+fn cursor_sprite() -> [u32; 256] {
+    let mut bytes = [0u8; 1024];
+    cursor(&mut bytes, 64, 4, (16, 16), (0, 0), (16, 16));
+    std::array::from_fn(|i| {
+        let rgb = u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+        if rgb == 0 {
+            0
+        } else {
+            rgb | 0xff000000
+        }
+    })
+}
+
+#[cfg(all(feature = "kms", test))]
+#[test]
+fn cursor_sprite_has_transparent_padding() {
+    let sprite = cursor_sprite();
+    for y in 0..16 {
+        for x in 0..16 {
+            let expected = if x > y / 2 {
+                0
+            } else if x == 0 || x == y / 2 || y == 15 {
+                0xff101828
+            } else {
+                0xffffffff
+            };
+            assert_eq!(sprite[y * 16 + x], expected);
+        }
     }
 }
 

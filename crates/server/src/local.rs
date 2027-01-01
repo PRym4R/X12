@@ -105,7 +105,13 @@ pub fn graphical(
     let listener = bind(dir)?;
     let screen = Screen { repaint, startup };
     thread::Builder::new().spawn(move || {
-        if let Err(err) = accept(listener, display, start, false, false, vec![], Some(screen)) {
+        // Only the file-backed compositor test can inject input over stdin.
+        #[cfg(test)]
+        let input = std::env::var_os("X12_TEST_EGL_DIRECTORY").is_some()
+            && std::env::var_os("X12_TEST_EGL_INPUT").is_some();
+        #[cfg(not(test))]
+        let input = false;
+        if let Err(err) = accept(listener, display, start, input, false, vec![], Some(screen)) {
             eprintln!("Display listener stopped: {err}");
         }
     })?;

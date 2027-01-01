@@ -608,6 +608,77 @@ fn preview(
     (width as u32, height as u32)
 }
 #[test]
+fn drag_across_output_boundary() {
+    let mut d = Display::default();
+    d.size = super::Size {
+        width: 1600,
+        height: 600,
+    };
+    let image = crate::Image {
+        id: 1,
+        w: 4,
+        h: 4,
+        pixels: vec![0x137ba5; 16],
+    };
+    d.execute(1, 7, &[1, 796, 1, 4, 4], None).unwrap();
+    d.execute(1, 8, &[1, 1], Some(&image)).unwrap();
+    d.execute(1, 11, &[1, 3, 1], None).unwrap();
+    d.press(796, 1);
+    for (dx, left) in [(2, 798), (2, 800), (-4, 796)] {
+        assert!(d.move_focus(dx, 0, true));
+        let pixels = d.compose(None, 795, 1, 10, 1, true);
+        for (i, p) in pixels.into_iter().enumerate() {
+            assert_eq!(
+                p,
+                if (left..left + 4).contains(&(795 + i)) {
+                    0x137ba5
+                } else {
+                    0
+                }
+            );
+        }
+    }
+    d.release();
+}
+
+#[test]
+fn drag_between_different_scales() {
+    let mut d = Display::default();
+    d.set_output(
+        super::Size {
+            width: 1600,
+            height: 600,
+        },
+        1,
+        1,
+    )
+    .unwrap();
+    d.configure_pair("3/2").unwrap();
+    let im = crate::Image {
+        id: 1,
+        w: 4,
+        h: 4,
+        pixels: vec![7; 16],
+    };
+    d.execute(1, 7, &[1, 796, 10, 4, 4], None).unwrap();
+    d.execute(1, 8, &[1, 1], Some(&im)).unwrap();
+    d.execute(1, 11, &[1, 3, 1], None).unwrap();
+    d.press(796, 10);
+    let mut old = (796, 10);
+    for (x, expected) in [(798, 26), (800, 36), (796, 16)] {
+        let y = d.layout.unwrap().cross_y(old.0, x, old.1);
+        let (ax, ay) = d.logical_point(old.0, old.1);
+        let (bx, by) = d.logical_point(x, y);
+        assert_eq!(by, 10);
+        assert!(d.move_focus(bx as i32 - ax as i32, by as i32 - ay as i32, true));
+        let px = d.compose(None, 795, 10, 12, 11, true);
+        assert_eq!(px.iter().filter(|&&v| v == 7).count(), expected);
+        old = (x, y);
+    }
+    d.release();
+}
+
+#[test]
 fn same_id_drag_and_reuse() {
     use crate::Image;
     let mut d = Display::default();

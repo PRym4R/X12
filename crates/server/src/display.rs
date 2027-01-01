@@ -5,6 +5,7 @@ mod controls;
 mod damage;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub(crate) mod decor;
+pub(crate) mod extended;
 mod text;
 pub(crate) mod wm;
 use x12_wire::{HEADER, MAX};
@@ -66,6 +67,19 @@ impl From<Vec<u32>> for WindowFrame {
 }
 
 impl WindowFrame {
+    // Recycle only unpinned CPU storage. A new Arc keeps the cache identity
+    // distinct from the weak baseline, even when the pixels reuse an address.
+    fn snapshot(old: Option<std::sync::Arc<Self>>, source: &[u32]) -> std::sync::Arc<Self> {
+        let mut pixels = old
+            .and_then(|frame| std::sync::Arc::try_unwrap(frame).ok())
+            .and_then(|frame| frame.pixels.into_inner())
+            .filter(|pixels| pixels.len() == source.len())
+            .unwrap_or_default();
+        pixels.clear();
+        pixels.extend_from_slice(source);
+        std::sync::Arc::new(pixels.into())
+    }
+
     fn cpu(&self) -> &[u32] {
         let pixels = self
             .pixels
@@ -101,6 +115,7 @@ struct Window {
 pub struct Display {
     clipboard: Option<(u32, Vec<u8>)>,
     pub(crate) output: Option<(Size, u32, u32)>,
+    pub(crate) layout: Option<extended::Layout>,
     pub(crate) kms_feedback: bool,
     #[cfg(all(feature = "egl", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) egl_import: bool,
@@ -112,6 +127,8 @@ pub struct Display {
     pub(crate) prime: Option<std::sync::mpsc::SyncSender<super::prime::Request>>,
     #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
     pub(crate) prime_syncobj: bool,
+    #[cfg(all(feature = "kms", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) prime_i915: bool,
     pub(crate) waiting: Vec<Flip>,
     pub(crate) damage: Option<damage::Damage>,
     pub(crate) size: Size,
@@ -226,11 +243,21 @@ impl Display {
         Some(())
     }
 
+    #[cfg(feature = "kms")]
+    pub(crate) fn resize_output(&mut self, native: Size) {
+        let (_, n, d) = self.output.expect("configured KMS output");
+        self.set_output(native, n, d).expect("existing scale");
+        self.cancel_drag();
+        self.track_damage();
+        // Live-scale subscribers can query the new dimensions via GetOutput.
+        self.wm.scale_changed(n, d);
+    }
+
     pub(crate) fn change_scale(&mut self, ratio: &str) -> Option<()> {
         let (native, old_n, old_d) = self.output?;
         let (n, d) = ratio.split_once('/')?;
         let (n, d) = (n.parse::<u32>().ok()?, d.parse::<u32>().ok()?);
-        if d == 0 || self.decorated {
+        if d == 0 || self.decorated || self.layout.is_some() {
             return None;
         }
         if u64::from(n) * u64::from(old_d) == u64::from(old_n) * u64::from(d) {
@@ -256,6 +283,7 @@ impl Display {
         w.owner == owner
             && w.id == window
             && w.frame.is_some()
+            && (!self.prime_i915 || w.buffer == (w.w, w.h))
             && !w.chrome.hidden
             && !self.decorated
             && self.overlay.is_none()
@@ -265,6 +293,9 @@ impl Display {
             })
     }
     pub fn logical_point(&self, x: u32, y: u32) -> (u32, u32) {
+        if let Some(layout) = self.layout {
+            return layout.hit(x, y);
+        }
         let Some((_, n, d)) = self.output else {
             return (x, y);
         };
@@ -559,7 +590,7 @@ impl Display {
                             d.present(win, im, resize || old_buffer != logical);
                         }
                     }
-                    win.frame = Some(std::sync::Arc::new(im.pixels.clone().into()));
+                    win.frame = Some(WindowFrame::snapshot(win.frame.take(), &im.pixels));
                 }
                 self.supersede(owner, id);
             }
@@ -698,7 +729,11 @@ impl Display {
         physical: bool,
     ) -> Vec<u32> {
         let mut out = vec![0; (w * h) as usize];
-        self.compose_layers(&self.stack, viewer, [x, y, w, h], physical, &mut out);
+        if let Some(layout) = self.layout.filter(|_| physical) {
+            self.read_pair(layout, viewer, [x, y, w, h], &mut out);
+        } else {
+            self.compose_layers(&self.stack, viewer, [x, y, w, h], physical, &mut out);
+        }
         out
     }
 
@@ -709,6 +744,10 @@ impl Display {
             height: h,
         } = self.native();
         assert_eq!(out.len(), (w * h) as usize);
+        if let Some(layout) = self.layout {
+            self.read_pair(layout, None, [0, 0, w, h], out);
+            return;
+        }
         // A full-size opaque base replaces every previous pixel. Check the
         // transparency bytes in bulk before skipping the clear and blend.
         let mut layers = self.stack.as_slice();
@@ -854,4 +893,20 @@ mod tests {
         d.disconnect(1);
         assert_eq!(d.snapshot(None, 0, 0, 1, 1), vec![0]);
     }
+}
+
+#[test]
+fn snapshot_reuses_only_unpinned_storage() {
+    use std::sync::Arc;
+    let first = WindowFrame::snapshot(None, &[1, 2]);
+    let baseline = Arc::downgrade(&first);
+    let address = first.cpu().as_ptr();
+    let next = WindowFrame::snapshot(Some(first), &[3, 4]);
+    assert_eq!(next.cpu().as_ptr(), address);
+    assert!(baseline.upgrade().is_none());
+    assert!(!baseline.ptr_eq(&Arc::downgrade(&next)));
+    let held = next.clone();
+    let last = WindowFrame::snapshot(Some(next), &[5, 6]);
+    assert_eq!(held.cpu(), &[3, 4]);
+    assert_eq!(last.cpu(), &[5, 6]);
 }

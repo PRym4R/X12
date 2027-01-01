@@ -108,12 +108,12 @@ impl Damage {
 
 impl Display {
     pub(crate) fn track_damage(&mut self) {
-        let size = self.native();
+        let size = self.scene_size();
         self.damage = Some(Damage {
             size,
             scale: self
                 .output
-                .filter(|&(_, n, d)| n != d)
+                .filter(|&(_, n, d)| self.layout.is_none() && n != d)
                 .and_then(|(_, n, d)| x12_wire::scale::Scale::new(n, d)),
             rows: vec![size.width..0; size.height as usize],
             overlay: Vec::new(),
@@ -198,7 +198,7 @@ impl Display {
             self.take_damage(force)?
                 .into_iter()
                 .map(|[x, y, w, h]| {
-                    let mut pixels = self.compose(None, x, y, w, h, true);
+                    let mut pixels = self.compose(None, x, y, w, h, self.layout.is_none());
                     self.paint_overlay(&mut pixels, x, y, w);
                     if self.decorated {
                         self.paint_shelf(&mut pixels, x, y, w);

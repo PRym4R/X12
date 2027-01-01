@@ -42,6 +42,294 @@ viewport stay at their logical positions. Multi-output routing is pending.
 The [client surface helpers](QUICKSTART.md#integer-density-surfaces)
 select a 1x or 2x backing image for a logical window.
 
+## Intermittent Intel output errors
+
+During reconnect regression testing on Intel HD Graphics 405 (i915,
+debug build, EGL and KMS), three of six uninstrumented offscreen runs
+failed. Two mismatches appeared during direct snapshot composition under
+an overlay. The third occurred on a resized page whose first pixel had
+zero alpha instead of 255. No cable changes or physical flips occurred.
+The first overlay failure predated coordinate diagnostics. A later run
+returned 0 instead of 53 at (1, 0).
+
+```sh
+env -u LIBGL_ALWAYS_SOFTWARE -u X12_EGL_TEST_SNAPSHOT X12_EGL_TEST_CARD=/dev/dri/card0 \
+  X12_EGL_TEST_SCANOUT=/dev/dri/renderD128 cargo test --locked --offline \
+  -p x12-server --features egl,kms egl_socket_output -- --nocapture
+```
+
+On the Intel laptop, log in on a foreground text console (Ctrl+Alt+F3).
+Run `python3 tools/gpu.py --card` from the repository to repeat the above
+test with framebuffer registration. The helper checks for seven successful
+registration/removal pairs at 641×401 and one at each resized output
+(640×400, 1366×768, 641×401) per run. The log is `target/gpu-card.log`.
+Omit `--card` for a render-only run logged to `target/gpu.log`.
+Leave the graphical session inactive until the command exits. A text VT
+does not guarantee exclusive GPU access. Neither test switches
+display modes or performs physical flips.
+
+The helper runs up to six separate debug tests with diagnostic reads
+disabled and a 120 s timeout per Cargo invocation. It overwrites
+the selected log, stops at the first failure or matching card0 error/reset
+event, and listens for delayed events for another 20 s when available.
+Events are device-wide. Missing events cannot exclude a reset. For a
+failed native wait, the compositor samples the fence again for logging
+only. Status 0 means pending, 1 means signaled and negative values report
+errors. A late signal does not override the original failure.
+
+Adding `X12_EGL_TEST_SNAPSHOT=1` reads the retained GPU buffer before
+composition. Three diagnostic runs passed. The extra read can change
+synchronization. The cause is unresolved and kernel logs were unavailable.
+Follow-up debug runs on the same GPU (Mesa 26.2.8) timed out waiting
+for GL fences during output and scene readback. The first native fence
+run also failed during output after resizing (`sync_file=-110`, 2 s
+wait budget). This does not establish a device reset or explain every
+earlier mismatch. Use an isolated GPU for further reproduction. Capture
+i915 logs and compare the same pixel checks with diagnostic reads disabled.
+
+The text-console run of `python3 tools/gpu.py` passed 6/6 debug EGL/KMS
+tests on Mesa Intel HD Graphics 405 (BSW), i915, kernel 6.18.66_1,
+`/dev/dri/renderD128`. Each run used native fences and checked seven
+641×401 frames, overlay and exposure, then three resized outputs
+(640×400, 1366×768, 641×401). All 18 resize checks passed. No unexpected
+CPU fallback, extra snapshot read, fence failure or reset event was logged.
+Flip rejection and timeout were simulated. This run omitted card0
+registration and physical flips. The different test conditions leave
+the cause of the earlier failures open.
+
+On the same Intel configuration, `python3 tools/gpu.py --card` passed
+6/6 debug runs with native fences. The driver registered and removed
+60 framebuffers on `/dev/dri/card0`, including 42 for the initial
+sequence and 18 after resizes. All overlay and pixel checks passed.
+No unexpected CPU fallback, fence error or reset event was logged.
+The timeout printed in each run was an intentional simulated flip
+failure. No physical mode change or flip was attempted.
+
+X12 now checks the native fence status through `SYNC_IOC_FILE_INFO`
+when the driver supports EGL native fences. Otherwise it waits on a GL
+fence. The two-second budget applies to the fence wait only. A timeout,
+failed fence or reported graphics reset invalidates the renderer. Before
+submission, a scene with CPU copies of every window and no active import
+can be redrawn in full on the CPU. X12 logs this and disables EGL.
+GPU-only scenes and active imports propagate the error. An uncertain
+KMS flip is never retried. The CPU replay unit test simulates failure
+and checks the complete image even for one damaged pixel.
+
+## Single-output KMS reconnect
+
+While the VT is active, the display thread checks cached DRM connector
+status every 500 ms between operations, including when idle. This is a
+polling interval, not a bound on detection latency. Extra attached outputs
+are counted and left unused. By default the first activation requires
+one connected output. With several attached, select one already active
+connector by its numeric DRM ID. Read the current ID for the intended
+port from sysfs with a command such as the following.
+
+```sh
+cat /sys/class/drm/card0-eDP-1/connector_id
+```
+
+On an isolated text VT, add `--connector ID` immediately after `--vt N`
+and before any input options. IDs are specific to the card and may change
+after reboot. X12 remembers the chosen ID across VT switches even when
+the initial selection was automatic. An unavailable port does not cause
+a switch to another display. Startup, resize and reattachment check that
+no other connector uses the target CRTC. Cloned outputs are unsupported.
+Without `--mirror` or `--right`, X12 drives only the selected output.
+
+A read-only check on i915 found connector 115 on CRTC 55 without another
+route on that CRTC. The inactive-buffer harness simulated two outputs,
+including reversed enumeration, an unavailable target, an unreadable
+encoder, a shared CRTC, mode changes and reconnect. Physical validation
+still requires two independently driven screens and a check that the
+unselected screen retains its original mode and framebuffer.
+
+On disconnection, X12 hides its cursor and synchronously disables the
+CRTC before releasing direct buffers. The session keeps window contents.
+Asynchronous frames processed while offline receive dropped feedback.
+New direct and EGL import requests are rejected while offline. Reconnection
+requires the original connector ID and an advertised non-interlaced mode
+at the current dimensions. X12 clears the initial page, checks the active
+framebuffer and redraws the desktop. It retries incompatible or rejected
+reattachments. It does not migrate to another port. An uncertain in-flight
+flip or failed disable remains fatal. VT reacquisition while unplugged
+is unsupported.
+
+The [mode harness](../tests/kms-mode.c) uses real inactive DRM buffers
+with simulated connectors, page-flip rejection and CRTC changes. It checks
+secondary attachment, unknown status, busy and failed detach, incompatible
+modes, a rejected reconnect, retry and restoration. For physical acceptance
+use an isolated single external output. Keep an application connected,
+unplug the display, submit an update, reconnect to the same port and
+verify the latest pixels, feedback and original console after exit.
+
+## Buffered KMS mirroring
+
+On an isolated text VT, specify `--connector ID --mirror SECOND_ID`
+after `--vt N` and before input options. Both connectors must already
+be active on separate CRTCs on the same card and support the requested
+resolution with matching buffer strides. The second output has its own
+two XRGB buffers and saved console state. A failed second setup triggers
+restoration of the first. Use `X12_KMS_VERIFY_FLIPS=1` to read back each
+controller's active framebuffer ID.
+
+Both screens show one desktop. By default EGL composition can run on the GPU,
+but the session reads pixels back and copies damaged bands into both
+mapped KMS buffers. The byte counter includes both copies. Client direct
+PRIME and the hardware cursor are rejected at startup. Live mode
+changes are unsupported. The two flips are sequential and may appear
+at different refreshes. Client presentation feedback requires both
+completions. If either cable is removed, presentation pauses for the
+pair until both can resume with a full repaint. For GPU output see
+[GPU mirroring](#gpu-mirroring).
+
+The inactive i915 test verified distinct handles, framebuffer IDs and
+pixel storage for four real 800×600 pages. Simulated controllers completed
+three paired flips, rejected the secondary flip after primary completion,
+then disconnected, reconnected and restored both saved states. Physical
+acceptance still requires observing both screens, checking alternating
+IDs on each CRTC and confirming console restoration after exit.
+
+## GPU mirroring
+
+Use the same two independently driven connectors and common resolution as
+[buffered mirroring](#buffered-kms-mirroring). Build with `egl,kms`, set
+`X12_EGL_COMPOSE=/dev/dri/renderD128` and `X12_EGL_SCANOUT=1`, and omit
+mouse and keyboard options. Leave `X12_PRIME` and `X12_KMS_CURSOR` unset.
+Use a 1:1 EGL-compatible scene. GPU mirror initialization or submission
+failure stops the session instead of presenting a CPU fallback.
+
+Each composed GBM page is registered twice on the shared DRM file before
+either flip. Both IDs reference the same DMA-BUF. Output pixels need no
+CPU readback or second copy. CPU-backed source uploads may still occur.
+The next page cannot be requested until both sequential flips complete.
+With `X12_EGL_RELEASE_WAIT=1`, each CRTC must support its own release fence.
+A rejected second flip after the first succeeds is fatal. A missing event
+leaves the pending framebuffer pinned through teardown.
+
+Run the offscreen diagnostic with no physical modesets or page flips.
+
+```sh
+cc -Wall -Wextra -Werror -DTEST_GPU_MIRROR tests/kms-mode.c crates/server/src/egl.c $(pkg-config --cflags --libs libdrm egl glesv2 gbm) -o target/kms-gpu-mirror
+env -u LIBGL_ALWAYS_SOFTWARE timeout -k 3s 25s target/kms-gpu-mirror /dev/dri/card0 /dev/dri/renderD128
+```
+
+Mesa Intel HD Graphics 405 (BSW), i915, passed three 800×600 frames
+using real GLES composition, native completion fences, GBM export and
+DRM registrations. The test independently read all 1,440,000 pixels
+after simulated completions. It injected second-registration failure,
+first and second flip rejection, and a missing secondary completion.
+Controllers, flips and restoration were simulated. Physical acceptance
+still requires two monitors, verified flips on both and separate checks
+of release fences and console restoration.
+
+## Extended desktop
+
+Use `--connector LEFT_ID --right RIGHT_ID` after `--vt N` on an isolated
+console. Both connectors must be independently active on one card with
+the same listed resolution and matching pitches. Specify the mode of one
+panel. Two 1366×768 panels expose one 2732×768 desktop with a shared scale.
+The combined width limit is 4096 pixels. The pointer and window coordinates
+span the full desktop. Buffered presentation supports the software cursor
+and splits updated byte ranges across the two padded KMS pages.
+
+The optional GPU path uses the same environment and input restrictions
+as [GPU mirroring](#gpu-mirroring). The compositor renders two views of
+one retained scene into separate double-buffered GBM allocations. Each
+uses offset zero. The earlier single-buffer experiment failed with EINVAL
+on i915 when registering a nonzero offset. Presentation waits for both
+sequential flips. Disconnecting either output pauses both. Live modesets,
+direct client scanout and live per-panel scale changes are unsupported.
+
+The inactive i915 harness verified both padded 1366×768 pages, a partial
+write across the seam and two independent DMA-BUF registrations with
+simulated flips. A server test moved a window across the boundary and back.
+Run `python3 tools/gpu.py --pair` on a text VT to check GPU pixels for
+mirrored and extended outputs. Inspect `target/gpu-pair.log`. Physical
+acceptance requires two displays and observation of window movement,
+cursor continuity, page flips and restoration on both.
+
+One text VT run of `python3 tools/gpu.py --pair` passed on Mesa Intel
+HD Graphics 405 (BSW), i915, with native completion fences. It verified
+three 800×600 mirrored frames and three 1600×600 extended frames split
+into separate 800×600 pages. All 4,320,000 pixel comparisons passed.
+The secondary errors 19 and 110 in each case were injected by the test.
+No GPU completion failure was logged. This run used simulated controllers
+and did not exercise physical release fences.
+
+During development with tty7 active on kernel 6.18.66_1, the earlier
+mirror diagnostic timed out before reaching the extended case. The
+native output wait returned -110. A post-wait query showed a pending
+0000:00:02.0 fence (status 0) and a signaled detached fence (status 1).
+The cause is unknown. No reset was established.
+
+### Independent panel scales
+
+With `--connector LEFT_ID --right RIGHT_ID`, set `X12_OUTPUT_SCALE=1/1`
+and `X12_RIGHT_SCALE=3/2` for 100% on the left and 150% on the right.
+The right override selects fixed startup ratios. Both fractions must be
+between 1 and 4 with positive terms up to 65535. Omit the override to
+retain the shared scale and existing live scale commands.
+
+The panels share a top edge. Each side rounds its own logical edges
+using the wire scale rules. Two 800×600 panels at 100% and 150% expose
+800×600 and 533×400 logical areas in a 1333×600 bounding rectangle.
+The area below the shorter logical panel is invisible. Pointer motion
+across the seam preserves logical height where possible and clamps to
+the target panel otherwise. Buffered output supports pointer input.
+Direct GPU output retains the no-mouse restriction of GPU mirroring.
+
+The compositor samples a logical scene per panel with nearest-neighbor
+filtering. High-density source detail can be lost in the logical scene.
+GetOutput has only one ratio slot and reports the left ratio with the
+combined physical size. Use GetDisplay for logical bounds. ReadOutput
+maps each side separately and still filters by client ownership.
+
+Tests cover 100/150%, 125/100% and 150/125% mapping and damage. A drag
+test moves a window across the seam and back at 100/150%. The updated
+`python3 tools/gpu.py --pair` diagnostic adds three 1333×600 logical
+frames and checks both physical pages against an independent 2+1 pixel
+pattern for 150%. One updated text VT run passed on Mesa Intel HD Graphics 405 (BSW),
+i915, kernel 6.18.66_1 with native fences. The mixed-scale case verified
+2,880,000 physical pixels across three pairs of 800×600 pages. The
+secondary rejection and timeout were injected. The test used simulated
+controllers and did not drive two physical monitors.
+
+## Live KMS resolution changes
+
+On a standalone KMS session with `X12_SCALE_STDIN=1`, send a line such
+as `mode 1280x800` through the redirected operator pipe. Select a listed
+non-interlaced mode on the same connector and CRTC. The server accepts
+640×400 through 4096×2160, keeps the scale and window positions, clamps
+the pointer and redraws both output paths as needed. End client direct
+scanout first. A pending flip, inactive VT or unknown mode blocks the
+change. A rejected modeset leaves the old buffers in use. After a successful
+modeset a failed CRTC check ends the session and attempts VT restoration.
+After a synchronous resize, reconnect or console restore, X12 reads the
+CRTC back and checks the framebuffer ID, origin and resolution. On a
+restore mismatch or unreadable state, it reports an error and withholds
+the release signal. Live-scale clients should query GetOutput after each event, even when the
+ratio is unchanged. A blank frame may appear during reconfiguration.
+
+Intel HD Graphics 405 (i915) advertised only 1366×768 on eDP-1. The EGL
+test verified retained window pixels across 640×400, 1366×768 and
+641×401 inactive outputs. The following test uses actual DRM buffers and
+simulates connector and CRTC state, including rejection and restoration.
+
+```sh
+cc -Wall -Wextra -Werror tests/kms-mode.c $(pkg-config --cflags --libs libdrm) -o target/kms-mode
+target/kms-mode /dev/dri/card0
+```
+
+On i915, the inactive-buffer test passed eight simulated readback faults.
+It injected a wrong framebuffer, wrong height, wrong origin and failed
+query separately after resize and restoration. It also verified recovery
+of the original nonzero origin after a failed resize verification.
+
+The [disposable VM suite](../tests/kms.py) includes an 800×600 to
+1280×800 round trip. Live hardware acceptance requires two supported
+modes, independent framebuffer checks and console restoration.
+
 ## Optional DRM/KMS output (Linux x86-64)
 
 Use a disposable Linux VM with one connected, active monitor and no other
@@ -75,7 +363,7 @@ the session. Protocol Sync still confirms request processing only.
 The backend restores
 the saved CRTC and closes the DRM descriptor before releasing the VT.
 On return it sets the mode again and redraws. SIGTERM requests normal
-shutdown. Crash recovery and monitor hotplug are untested.
+shutdown. Crash recovery and physical cable removal are untested.
 
 Each KMS connection defaults to two outstanding asynchronous submissions
 across its windows. Negotiate `X12_CAP_KMS_PRESENT | X12_CAP_QUEUE_DEPTH`
@@ -151,7 +439,7 @@ Run `python3 tests/prime-wire.py --disposable-vm --release` separately
 to check [release fences](../protocol/draft-0.2.md#drm-release-fence-core-35)
 on a VirtIO device supporting atomic KMS and DRM syncobj. The client waits
 on the kernel object before reading the X12 event and verifies the exported
-sync_file. The VM test uses CPU waits. GPU waits on a physical KMS release remain untested.
+sync_file. The VM test uses CPU waits. The compositor tests physical release waits separately.
 
 With both VGEM and atomic VirtIO available in the same disposable VM,
 run `python3 tests/prime-wire.py --disposable-vm --combined` to exercise
@@ -261,7 +549,7 @@ target/debug/x12-server --fbdev target/mouse-session --vt 1 --mouse /dev/input/e
 ```
 
 The server needs access to the selected evdev node. It exclusively grabs
-one relative pointer while active. It closes the device before releasing
+one relative mouse or calibrated indirect touchpad while active. It closes the device before releasing
 the VT and reopens the path on return. Movement and the left button work.
 Devices reporting keyboard keys are rejected. Keyboard input still goes
 to the text console. Do not type into the VM while this server runs.
@@ -546,7 +834,7 @@ fallback clears the cache. A private read can fetch all pending windows
 of the requesting session. Other sessions keep their GPU snapshots.
 A window in shared scratch storage still needs an immediate CPU copy.
 Until opacity is known, a GPU-only window cannot hide lower layers from
-the compositor. Output patches still cross back to CPU memory. This
+the compositor. By default, output patches cross back to CPU memory. This
 synchronous path has no end-to-end zero-copy or speed guarantee.
 
 Build and run the [GBM client](../tests/egl-client.c) against a running
@@ -570,6 +858,160 @@ X12_EGL_TEST_CLIENT="$PWD/target/egl-client" LIBGL_ALWAYS_SOFTWARE=1 \
     cargo test --locked --offline -p x12-server --features egl -- compositor::
 ```
 
+
+### Intel direct scanout
+
+Experimental trusted-client mode for i915. Build with `make hello` and
+then `cargo build --release --locked --offline -p x12-server --features egl,kms`.
+On an isolated VT run `bash tools/direct.sh`. The script selects
+`X12_PRIME=i915` with EGL scanout and release waits, without input devices.
+Only synchronous PrimeFlip and PrimeEnd are enabled for this profile.
+Use one linear XRGB8888 DMA-BUF at native resolution and scale 1:1.
+The client finishes writes before submission and holds the page immutable
+until successful replacement or end. The server submits the original
+buffer to KMS and retains an opaque GPU snapshot for later composition.
+This costs a full GPU copy and a completion wait per submission. Overlap switches
+to composition. The client explicitly resubmits after exposure.
+
+The client fills two i915 buffers on the CPU. The test-only observer
+reads each registered page, checks RGB against the expected patterns and
+matches its ID to the active CRTC. It checks client DMA-BUF inode identity
+on both direct flips and distinct compositor storage during overlap,
+exposure and end. These reads preclude performance conclusions.
+Offscreen checks on Intel HD Graphics 405 verified both 1366×768 buffer
+identities and patterns. A separate 641×401 test verified the GPU snapshot
+after a simulated successful flip, rejected replacement and overlay removal.
+The physical release-build test on Intel HD Graphics 405 (i915, card0,
+renderD128, 1366×768) confirmed eight KMS flips. Both direct pages
+matched the client DMA-BUF identities. All five transition frames matched
+their expected RGB patterns, including the overlay, the restored first
+frame and the second frame after PrimeEnd. Direct resubmission required
+an explicit client request. This run used no pointer device and retained
+the extra GPU snapshot copy.
+
+### Hardware cursor
+
+For standalone KMS, set `X12_KMS_CURSOR=1` with a supported
+`--mouse` device. The server uses a free ARGB8888 cursor plane with a
+64×64 buffer and the same 16-pixel arrow as the software path. Motion
+alone updates plane coordinates. Window damage still triggers composition.
+If setup or movement fails, the server hides its plane and refreshes the
+full CPU output with a software cursor. A failed hide aborts presentation.
+VT release tears down the plane and VT return reacquires it on redraw.
+
+Build hello and the release server with EGL and KMS. On an isolated
+active text console run `bash tools/cursor.sh`. The 15-second diagnostic
+uses `X12_KMS_CURSOR=check` to move the arrow without reading input.
+It checks the cursor framebuffer and coordinates, the active primary
+framebuffer, seven normal flips, at least ten distinct positions after
+the first flip and cursor cleanup. Confirm visible motion and return to
+the text console. This sweep does not exercise input or VT switching.
+
+On Intel HD Graphics 405 (i915, release EGL/KMS build, 1366×768),
+the driver confirmed 141 distinct positions on plane 50 after the first
+flip. The primary framebuffer matched the last confirmed flip at each
+check. The three hello clients produced the expected seven primary flips
+including the initial desktop. Cursor removal succeeded on exit.
+
+For physical touchpad motion use `bash tools/pad.sh` from the same text
+console. Move one finger without clicking for 15 seconds. The script
+selects a single touchpad by its by-path event link and device name,
+enables the normal hardware cursor and checks at least ten distinct
+positions. No automatic sweep runs. The evdev path uses ABS_X/Y,
+BTN_TOUCH and BTN_TOOL_FINGER with positive axis resolutions. Motion
+uses 18 pixels/mm with fractional carry. Lifting the finger or leaving
+single-finger mode resets the baseline. Physical BTN_LEFT is forwarded.
+Tap-to-click, acceleration, gestures and palm rejection are unsupported.
+
+The ELAN1200 test on Intel HD Graphics 405 (i915, release EGL/KMS build,
+1366×768) confirmed 1,118 distinct cursor positions on plane 50 with
+seven primary flips and successful cursor cleanup. The operator confirmed
+motion. This run did not test clicks or measure input latency.
+
+### Experimental EGL scanout
+
+Build the server with `--features egl,kms`. Only in an isolated KMS session
+with DRM master, set `X12_EGL_COMPOSE=/dev/dri/renderD128` and
+`X12_EGL_SCANOUT=1`. Leave `X12_PRIME` unset. Omit `--mouse` unless using the hardware cursor.
+Check the logged renderer and `X12 EGL scanout enabled=true`.
+
+The GPU updates damaged rectangles in a retained scene and writes the
+whole frame to alternating linear GBM pages. Each submission waits for
+GPU completion and a confirmed KMS flip before reuse. The successful path skips
+CPU output readback. A definite submission rejection restores a full CPU
+frame and disables scanout. An uncertain flip error propagates without retry.
+
+For an isolated physical run, add `X12_KMS_VERIFY_FLIPS=1` to the server
+environment. After each page-flip event the server queries the active CRTC
+and compares its framebuffer ID with the submitted ID. A failed query,
+inactive mode or mismatch stops presentation with EIO. The check adds a
+driver query and logging per flip, so leave it off for timing runs.
+
+With client direct scanout disabled, submit at least three distinct
+updates, waiting for each completion. Require `path=prime` and
+`verified=1` for each composed frame, check the visible changes and
+confirm display restoration on exit. The event sequence is a DRM vblank
+sequence. Framebuffer IDs can be recycled. Neither identifies backing
+storage or proves a GPU wait on a release fence.
+
+Set `X12_EGL_RELEASE_WAIT=1` with EGL scanout to request an atomic
+OUT_FENCE_PTR on each replacement. The display thread imports the fence
+into the current EGL context and queues eglWaitSyncKHR before polling for
+the flip event. Subsequent draws on that context follow the wait. The
+first replacement retires a software buffer. The normal synchronous flip
+check and GPU completion wait remain. A post-commit wait failure stops presentation.
+The TTY script enables this mode and checks the retired and active IDs
+for each flip. Its pending count excludes the first replacement and
+samples fence state immediately before the wait. A pending sample alone
+cannot establish GPU stall time. A release build with EGL and KMS on Intel HD Graphics 405 (i915,
+renderD128 and card0, 1366×768) queued seven EGL waits and verified all
+seven active framebuffer IDs. The first commit retired the initial software
+buffer. All six subsequent replacements reported pending immediately before
+the wait on the previous GPU page. Three client pixel checks passed.
+The run retained synchronous flip confirmation and did not force fallback.
+
+Before release waits were added, the [text console test](../tools/test-kms-tty.sh) on Intel HD Graphics 405
+(i915, release build with EGL and KMS, card0 and renderD128) recorded
+seven PRIME completions at 1366×768 on connector 115, CRTC 55. All seven
+active framebuffer IDs matched the submitted IDs. Three client connections
+each read back the expected private center pixel. This run did not measure
+monitor latency, test a GPU wait on a KMS release fence or force fallback.
+
+For a controlled fallback test on the same isolated text VT, run
+`bash tools/fallback.sh` after building the release server
+and hello client. The script builds [a test-only library](../tests/kms-fallback.c)
+and loads it only into the test server. On the fourth PRIME framebuffer
+registration it supplies a zero pitch to the real driver and requires
+EINVAL. The test expects three verified PRIME flips followed by four
+verified dumb-buffer flips. Before each CPU flip it reads every visible
+RGB pixel from the mapped page and checks the hello window or empty
+desktop. It matches that page ID to the active CRTC after the flip.
+EGL composition can remain active during CPU output. This exercises
+a controlled pre-commit rejection, not GPU loss or a post-commit timeout.
+The default test continues to check release fences without injection.
+
+On Intel HD Graphics 405 (i915, card0 and renderD128, release EGL/KMS
+build at 1366×768), three verified PRIME flips preceded the controlled
+EINVAL on registration four. All four subsequent CPU pages matched the
+reference across 4,196,352 RGB pixel comparisons. KMS confirmed each
+page as active after the flip. The checks include full-page reads before
+presentation, so the logged render times are unsuitable for benchmarking.
+
+To check pixels and register inactive framebuffers without changing the
+display, select matching render and primary nodes for the same GPU.
+
+```sh
+env -u LIBGL_ALWAYS_SOFTWARE X12_EGL_TEST_SCANOUT=/dev/dri/renderD128 \
+  X12_EGL_TEST_CARD=/dev/dri/card0 cargo test --release --locked --offline \
+  -p x12-server --features egl,kms egl_socket_output -- --nocapture
+```
+
+On Intel HD Graphics 405 (i915), the test mapped both pages for comparison
+against the CPU reference over seven 641×401 frames. KMS accepted and
+removed each XRGB8888 framebuffer with a 2816-byte stride. The last
+of the seven submissions simulated rejection to check full-frame recovery.
+A separate simulated timeout propagated after exactly one attempt. This test
+does not establish physical scanout, release timing, speed or zero-copy.
 
 ### Physical EGL validation
 
@@ -634,10 +1076,9 @@ three runs. All 4096 copied pixels matched in every run. A pending poll
 cannot establish how long the GPU waited or rule out completion between
 the poll and the wait. This is a correctness check, not a latency benchmark.
 
-The single active eDP output belonged to an X11 session. The card
+During the standalone probe the single active eDP output belonged to an X11 session. The card
 advertised OUT_FENCE_PTR and syncobj support, but the probing file
 was not DRM master. No physical page flip was attempted. The existing
-X12 direct presentation path also restricts exporters to VirtIO.
-Physical acceptance still requires a dedicated KMS session or leased
-output, a supported scanout buffer and a replacement commit whose
-OUT_FENCE retires the old buffer before GPU reuse.
+VirtIO profile restricts exporters to VirtIO.
+The separate [EGL scanout test](#experimental-egl-scanout) exercised
+physical replacement fences on the compositor output pages.

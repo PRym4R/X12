@@ -29,6 +29,32 @@ static int extension(const char *list, const char *name) {
     return 0;
 }
 
+int x12_egl_queue_wait(int fd) {
+    EGLDisplay d = eglGetCurrentDisplay();
+    if (fd < 0 || d == EGL_NO_DISPLAY || eglGetCurrentContext() == EGL_NO_CONTEXT) return 0;
+    const char *ext = eglQueryString(d, EGL_EXTENSIONS);
+    if (!extension(ext, "EGL_ANDROID_native_fence_sync") ||
+        !extension(ext, "EGL_KHR_wait_sync")) return 0;
+    PFNEGLCREATESYNCKHRPROC create = (PFNEGLCREATESYNCKHRPROC)eglGetProcAddress("eglCreateSyncKHR");
+    PFNEGLDESTROYSYNCKHRPROC destroy = (PFNEGLDESTROYSYNCKHRPROC)eglGetProcAddress("eglDestroySyncKHR");
+    PFNEGLWAITSYNCKHRPROC wait = (PFNEGLWAITSYNCKHRPROC)eglGetProcAddress("eglWaitSyncKHR");
+    if (!create || !destroy || !wait) return 0;
+    int copy = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+    if (copy < 0) return 0;
+    const EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, copy, EGL_NONE };
+    EGLSyncKHR ready = create(d, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
+    if (ready == EGL_NO_SYNC_KHR) {
+        close(copy);
+        return 0;
+    }
+    struct pollfd state = { .fd = fd, .events = POLLIN };
+    int ok = poll(&state, 1, 0) >= 0 && !(state.revents & ~POLLIN) &&
+             wait(d, ready, 0) == EGL_TRUE;
+    if (!destroy(d, ready) || !ok) return 0;
+    glFlush();
+    return glGetError() == GL_NO_ERROR ? (state.revents ? 1 : 2) : 0;
+}
+
 enum { SIDE = 64 };
 
 int x12_egl_supports(EGLDisplay d, struct x12_egl_format offer) {
@@ -184,7 +210,7 @@ static int check_images(const char *node, int native) {
         LOAD(PFNEGLCREATESYNCKHRPROC, eglCreateSyncKHR);
         LOAD(PFNEGLDESTROYSYNCKHRPROC, eglDestroySyncKHR);
         LOAD(PFNEGLDUPNATIVEFENCEFDANDROIDPROC, eglDupNativeFenceFDANDROID);
-        LOAD(PFNEGLWAITSYNCKHRPROC, eglWaitSyncKHR);
+
         int client = open(node, O_RDWR | O_CLOEXEC);
         uint32_t local, remote;
         int obj, wait_fd;
@@ -204,16 +230,10 @@ static int check_images(const char *node, int native) {
         CHECK(!drmSyncobjDestroy(client, local));
         close(client);
         CHECK(eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, c));
-        observed = dup(wait_fd);
-        CHECK(observed >= 0);
-        const EGLint attrs[] = { EGL_SYNC_NATIVE_FENCE_FD_ANDROID, wait_fd, EGL_NONE };
-        EGLSyncKHR ready = eglCreateSyncKHR(d, EGL_SYNC_NATIVE_FENCE_ANDROID, attrs);
-        CHECK(ready != EGL_NO_SYNC_KHR); /* EGL owns wait_fd now. */
-        struct pollfd state = { .fd = observed, .events = POLLIN };
-        CHECK(poll(&state, 1, 0) >= 0 && !(state.revents & (POLLERR | POLLNVAL)));
-        printf("Before eglWaitSyncKHR: %s\n", state.revents & POLLIN ? "signaled" : "pending");
-        CHECK(eglWaitSyncKHR(d, ready, 0) == EGL_TRUE);
-        CHECK(eglDestroySyncKHR(d, ready));
+        observed = wait_fd;
+        int status = x12_egl_queue_wait(observed);
+        CHECK(status);
+        printf("Before eglWaitSyncKHR: %s\n", status == 1 ? "signaled" : "pending");
     } else {
         release = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         CHECK(release);
